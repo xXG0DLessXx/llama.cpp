@@ -2435,10 +2435,25 @@ static vk_moe_vec_config ggml_vk_moe_vec_config(uint32_t sum_slots) {
     return { 1, 8 };
 }
 
-// gate+up for a dense FFN (the shared expert) has too few rows to fill the GPU with one subgroup per row, so 4 subgroups split K, like the regular mat-vec's workgroup.
+// gate+up for a dense FFN (the shared expert) has too few rows to fill the GPU with one subgroup per row, so subgroups split K, like the regular mat-vec's workgroup.
 // The routed experts have enough rows.
-static uint32_t ggml_vk_moe_gate_up_ksplit(bool dense) {
-    return dense ? 4 : 1;
+// The split targets 128 lanes per row: 4 subgroups of 32, but only 2 of 64 (wave64 GCN). With 4 x 64 lanes a row of a
+// few thousand values leaves each lane one or two loads, and the kernel is latency bound (Vega 7: 3x slower than the
+// unfused mat-vec). GGML_VK_MOE_GATE_UP_KSPLIT overrides it for experiments.
+static uint32_t ggml_vk_moe_gate_up_ksplit(const vk_device & device, bool dense) {
+    if (!dense) {
+        return 1;
+    }
+    // A workgroup holds whole tasks (2 * KSPLIT subgroups), so only 1, 2 and 4 are valid.
+    static const uint32_t env_ksplit = [] {
+        const char * s = getenv("GGML_VK_MOE_GATE_UP_KSPLIT");
+        const uint32_t v = s ? (uint32_t)std::stoul(s) : 0u;
+        return (v == 1 || v == 2 || v == 4) ? v : 0u;
+    }();
+    if (env_ksplit > 0) {
+        return env_ksplit;
+    }
+    return std::max<uint32_t>(1, 128 / std::max<uint32_t>(device->subgroup_size, 1));
 }
 
 // Every type with a dequantize4 has a MoE kernel, which leaves out the ternary types.
@@ -10927,6 +10942,14 @@ static bool ggml_vk_moe_tensors_ok(const ggml_backend_vk_context * ctx, const gg
             ggml_vk_should_use_mmvq(ctx->device, (uint32_t)a->ne[1], 1, (uint32_t)a->ne[0], a->type)) {
             return false;
         }
+        // On wave64 devices (GCN) the fused dense gate+up stays slower than two regular mat-vecs, whose per-type
+        // kernels stream the weights better than the fused kernel's generic dequantize loop (Vega 7, gemma-4 26B-A4B
+        // shared expert q4_0 2112x2816: 241 us fused vs 2 x 103 us). Routed experts still fuse.
+        // GGML_VK_MOE_GATE_UP_DENSE=1 keeps the dense fusion anyway.
+        static const bool force_dense = getenv("GGML_VK_MOE_GATE_UP_DENSE") != nullptr;
+        if (mm->op == GGML_OP_MUL_MAT && ctx->device->subgroup_size >= 64 && !force_dense) {
+            return false;
+        }
         // Fused gate+up was slower for dense FFNs with n_ff > n_embd.
         // Both projections use the same shader and must match in weight type, shape and scale layout.
         return (mm->op == GGML_OP_MUL_MAT_ID ? mm->src[2]->ne[1] <= VK_MOE_GATE_UP_MAX_TOKENS : mm->src[0]->ne[1] <= mm->src[0]->ne[0]) &&
@@ -10938,7 +10961,7 @@ static bool ggml_vk_moe_tensors_ok(const ggml_backend_vk_context * ctx, const gg
                (!bias || ggml_vk_moe_bias_ok(cgraph->nodes[node_idx + 1])) &&
                (!bias || ggml_vk_moe_bias_ok(cgraph->nodes[node_idx + 3])) &&
                ggml_vk_moe_dispatch_fits(ctx->device, 0, mm->ne[0], mm->op == GGML_OP_MUL_MAT_ID ? mm->src[2]->ne[0] : 1,
-                                         ggml_vk_moe_gate_up_ksplit(mm->op != GGML_OP_MUL_MAT_ID));
+                                         ggml_vk_moe_gate_up_ksplit(ctx->device, mm->op != GGML_OP_MUL_MAT_ID));
     }
     // MOE_DOWN_SUM
     const ggml_tensor * ids = mm->src[2];
@@ -11076,7 +11099,7 @@ static void ggml_vk_moe_gate_up(ggml_backend_vk_context * ctx, vk_context & subc
     pc.limit = ggml_get_op_params_f32(dst, 3);
 
     const vk_moe_vec_key key = { a->type, b->type, dst->type, (uint32_t)a->ne[0], 0, (int32_t)ggml_get_glu_op(dst), bias_g != nullptr,
-                                 ggml_vk_moe_gate_up_ksplit(ids == nullptr) };
+                                 ggml_vk_moe_gate_up_ksplit(ctx->device, ids == nullptr) };
     const vk_moe_vec_config c = ggml_vk_moe_vec_config(key.sum_slots);
     GGML_ASSERT(pc.M % c.rows == 0);
     // KSPLIT subgroups for every ROWS gate rows of an expert, and KSPLIT for the up rows.
