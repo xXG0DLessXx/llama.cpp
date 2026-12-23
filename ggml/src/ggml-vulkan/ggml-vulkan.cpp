@@ -2428,9 +2428,20 @@ struct vk_moe_vec_config {
     uint32_t rows, nsg;
 };
 
-static vk_moe_vec_config ggml_vk_moe_vec_config(uint32_t sum_slots) {
+// The down projection + sum computes ROWS output rows per subgroup. Its rows are short (n_ff of an expert, e.g. 704), so
+// a wave64 subgroup leaves lanes idle in the last K step; more rows per subgroup keep more weight loads in flight.
+// GGML_VK_MOE_SUM_ROWS overrides it (1, 2, 4 or 8).
+static vk_moe_vec_config ggml_vk_moe_vec_config(const vk_device & device, uint32_t sum_slots) {
     if (sum_slots > 0) {
-        return { 2, sum_slots };
+        static const uint32_t env_rows = [] {
+            const char * s = getenv("GGML_VK_MOE_SUM_ROWS");
+            const uint32_t v = s ? (uint32_t)std::stoul(s) : 0u;
+            return (v == 1 || v == 2 || v == 4 || v == 8) ? v : 0u;
+        }();
+        // Vega 7 (gfx90c), gemma-4 26B-A4B down projection k=704: 2 rows 10.2 ms/token, 4 rows 8.5, 8 rows best,
+        // 16 rows slower again (register pressure).
+        const uint32_t rows = device->subgroup_size >= 64 ? 8u : 2u;
+        return { env_rows ? env_rows : rows, sum_slots };
     }
     return { 1, 8 };
 }
@@ -5454,7 +5465,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         const char * data = nullptr;
         GGML_ASSERT(ggml_vk_moe_vec_shader(device, type, key.b_type, key.d_type, len, data));
         const uint32_t sg = device->subgroup_size;
-        const vk_moe_vec_config c = ggml_vk_moe_vec_config(key.sum_slots);
+        const vk_moe_vec_config c = ggml_vk_moe_vec_config(device, key.sum_slots);
         const std::string name = std::string("mul_mat_vec_moe_") + ggml_type_name(type) +
                                  (key.b_type == GGML_TYPE_F32 && key.d_type == GGML_TYPE_F32 ? "" : std::string("_") + ggml_type_name(key.b_type) + "_" + ggml_type_name(key.d_type)) +
                                  "_k" + std::to_string(key.K) +
@@ -10737,7 +10748,7 @@ static bool ggml_vk_moe_vec_supported(const ggml_backend_vk_context * ctx, const
 // Whether the dispatch of a kernel with M rows per expert and n_used expert slots fits the device's limits on the workgroup
 // size and count, sized as ggml_vk_moe_gate_up and ggml_vk_moe_down_sum size it.
 static bool ggml_vk_moe_dispatch_fits(const vk_device & device, uint32_t sum_slots, uint64_t M, uint64_t n_used, uint32_t ksplit) {
-    const vk_moe_vec_config c = ggml_vk_moe_vec_config(sum_slots);
+    const vk_moe_vec_config c = ggml_vk_moe_vec_config(device, sum_slots);
     const uint64_t size = (uint64_t)device->subgroup_size * c.nsg;
     // gate+up has KSPLIT subgroups for every ROWS gate rows of an expert, and KSPLIT for the up rows. The sum has a workgroup for
     // every ROWS rows.
@@ -11051,7 +11062,7 @@ static void ggml_vk_moe_down_sum(ggml_backend_vk_context * ctx, vk_context & sub
     const ggml_tensor * weight_scale = ggml_vk_moe_vec_scale(mm, pc.scale_stride, pc.scale_row);
 
     const vk_moe_vec_key key = { a->type, b->type, dst->type, (uint32_t)a->ne[0], pc.nei0, -1, add_id != nullptr, 1 };
-    const vk_moe_vec_config c = ggml_vk_moe_vec_config(key.sum_slots);
+    const vk_moe_vec_config c = ggml_vk_moe_vec_config(ctx->device, key.sum_slots);
     GGML_ASSERT(pc.M % c.rows == 0);
     const vk_subbuffer b_buf = ggml_vk_tensor_subbuffer(ctx, b);
     const vk_subbuffer a_buf = ggml_vk_moe_subbuffer(ctx, a, pc.a_offset0, b_buf);
@@ -11100,7 +11111,7 @@ static void ggml_vk_moe_gate_up(ggml_backend_vk_context * ctx, vk_context & subc
 
     const vk_moe_vec_key key = { a->type, b->type, dst->type, (uint32_t)a->ne[0], 0, (int32_t)ggml_get_glu_op(dst), bias_g != nullptr,
                                  ggml_vk_moe_gate_up_ksplit(ctx->device, ids == nullptr) };
-    const vk_moe_vec_config c = ggml_vk_moe_vec_config(key.sum_slots);
+    const vk_moe_vec_config c = ggml_vk_moe_vec_config(ctx->device, key.sum_slots);
     GGML_ASSERT(pc.M % c.rows == 0);
     // KSPLIT subgroups for every ROWS gate rows of an expert, and KSPLIT for the up rows.
     const uint32_t n_subgroups = 2 * key.ksplit * pc.nei0 * pc.M / c.rows;
