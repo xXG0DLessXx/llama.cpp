@@ -1470,6 +1470,19 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
             result.block_rows = 8;
         }
         result.workgroup_size = std::min(result.workgroup_size, result.block_cols * result.d_split * result.row_split);
+
+        // 17-24 rows at head size 512 (e.g. 3 tokens x GQA 8 when verifying 2 drafted tokens): one 24-row tile
+        // instead of two 16-row tiles, so the K/V cache is read once. d_split 32 and 16 columns keep it in registers.
+        if (hsk >= 512 && n_rows > 16 && n_rows <= 24) {
+            vk_fa_tuning_params tall = result;
+            tall.block_rows = 24;
+            tall.d_split    = 32;
+            tall.block_cols = 16;
+            tall.workgroup_size = std::min(tall.workgroup_size, tall.block_cols * tall.d_split * tall.row_split);
+            if (ggml_vk_flash_attn_scalar_shmem_support(device, tall, hsk, hsv, f32acc, k_type, v_type)) {
+                result = tall;
+            }
+        }
     }
 
     // On AMD RDNA, for small head sizes and big batch size the shader uses few registers, so too many subgroups get scheduled
