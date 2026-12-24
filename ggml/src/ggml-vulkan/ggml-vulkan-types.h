@@ -848,6 +848,7 @@ struct vk_device_struct {
     uint64_t min_imported_host_pointer_alignment;
     bool external_memory_host {};
     bool fp16;
+    bool mm_f32acc = false; // GGML_VK_F32ACC
     bool bf16;
     bool pipeline_robustness;
     bool memory_priority;

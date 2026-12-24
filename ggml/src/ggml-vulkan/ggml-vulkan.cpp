@@ -5884,6 +5884,10 @@ vk_device ggml_vk_get_device(size_t idx) {
         const char* GGML_VK_DISABLE_GRAPH_OPTIMIZE = getenv("GGML_VK_DISABLE_GRAPH_OPTIMIZE");
         device->disable_graph_optimize = GGML_VK_DISABLE_GRAPH_OPTIMIZE != nullptr;
         device->disable_narrow_mul_mat = getenv("GGML_VK_DISABLE_NARROW_MUL_MAT") != nullptr;
+        // f32 accumulation in the matrix-matrix kernels even where f16 accumulation is allowed: prompt processing
+        // of some models (e.g. gemma-4) loses accuracy with f16 sums; the matrix-vector kernels always use f32
+        const char * GGML_VK_F32ACC = getenv("GGML_VK_F32ACC");
+        device->mm_f32acc = GGML_VK_F32ACC != nullptr && strcmp(GGML_VK_F32ACC, "0") != 0;
 
         bool fp16_storage = false;
         bool fp16_compute = false;
@@ -8308,6 +8312,7 @@ static bool ggml_vk_prec_allows_f16acc(ggml_prec prec) {
 }
 
 static bool ggml_vk_get_mul_mat_mat_f16acc(ggml_backend_vk_context * ctx, ggml_type src0_type, ggml_type src1_type, ggml_prec acc_prec) {
+    if (ctx->device->mm_f32acc) return false;
     if (src0_type == GGML_TYPE_F32 || src0_type == GGML_TYPE_BF16) return false;
     if (src1_type == GGML_TYPE_Q8_1 || src1_type == GGML_TYPE_F8_E4M3) return false;
     const bool prec_allows_f16 = ggml_vk_prec_allows_f16acc(acc_prec);
