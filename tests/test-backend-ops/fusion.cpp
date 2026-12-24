@@ -5273,6 +5273,15 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_moe_down_sum(GGML_TYPE_Q4_0, 16, 4, 64, 512, 0, 1, 0, 1));
     test_cases.emplace_back(new test_moe_down_sum(GGML_TYPE_Q4_0, 16, 4, 64, 512, 0, 1, 0, 2));
     test_cases.emplace_back(new test_moe_down_sum(GGML_TYPE_F32, 4, 4, 64, 512, 2));
+    // verify batches of 2..4 tokens: shared experts across tokens (Vulkan expert dedup), Gemma 4 26B-A4B shapes
+    for (int64_t n : {2, 3, 4}) {
+        for (ggml_type type : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_F32, GGML_TYPE_IQ4_XS}) {
+            test_cases.emplace_back(new test_moe_down_sum(type, 128, 8, 2816, 704, 0, n));
+            test_cases.emplace_back(new test_moe_down_sum(type, 8, 8, 64, 512, 0, n));
+            test_cases.emplace_back(new test_moe_down_sum(type, 10, 8, 64, 512, 0, n, 0, 1));
+        }
+        test_cases.emplace_back(new test_moe_down_sum(GGML_TYPE_Q4_0, 8, 4, 64, 512, 1, n, 2, 2));
+    }
     for (ggml_type type : all_types) {
         // Three K-quant blocks exercise the odd block tail in both the routed and dense kernels.
         test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU,     1, 64, 768, {16, 4}));
@@ -5355,6 +5364,13 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
 #endif
 
 void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    // MoE down projection + sum of a speculative verify batch (Gemma 4 26B-A4B shapes): 128 experts, 16 (much sharing)
+    for (int64_t n : {1, 2, 3}) {
+        for (int nm : {128, 16}) {
+            test_cases.emplace_back(new test_moe_down_sum(GGML_TYPE_Q4_0, nm, 8, 2816, 704, 0, n));
+        }
+    }
+
 
     // RMS_NORM and fused variants at decode and prefill shapes
     for (int64_t n_tokens : {1, 512}) {

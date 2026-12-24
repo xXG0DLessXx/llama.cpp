@@ -22,6 +22,13 @@ const uint KPI = K_PER_ITER * KSTEP;
 
 uint a_offset, b_offset, d_offset, y_offset;
 
+// The b offset of column j. Expert dedup (mul_mat_vec_base.glsl) packs the tokens that use the expert into columns.
+#ifdef MUL_MAT_ID
+#define COL_B(j) (DEDUP_T > 0 ? dedup_tok_of(j) * p.batch_stride_b : (j)*p.batch_stride_b + b_offset)
+#else
+#define COL_B(j) ((j)*p.batch_stride_b + b_offset)
+#endif
+
 vec4 load_b(const uint j, const uint iybs, const uint iqs, const bool lastiter, out bool OOB_y, out bool OOB_z, out bool OOB_w) {
     // Check if the latter elements are OOB, and don't fetch B or accumulate it.
     OOB_y = lastiter && (iybs + iqs + y_offset >= p.ncols);
@@ -48,7 +55,9 @@ vec4 load_b(const uint j, const uint iybs, const uint iqs, const bool lastiter, 
     }
 }
 
-void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const uint num_rows, const uint tid, const uint i, bool lastiter, const uint col0)
+// col0: the first column of this chunk; nc: the number of columns in use (a constant at each call site,
+// so the guard below folds away)
+void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const uint num_rows, const uint tid, const uint i, bool lastiter, const uint col0, const uint nc)
 {
 #if K_PER_ITER == 8
     // Loop rows outside and columns inside, so each A block is dequantized once for all columns.
@@ -69,16 +78,19 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
             v2 = v2 * dm.x + dm.y;
         }
         [[unroll]] for (uint j = col0; j < min(col0 + COL_CHUNK, NUM_COLS); ++j) {
+            if (j >= nc) {
+                continue;
+            }
 #if QUANT_R == 2
             // Note that we end up fetching bogus elements here, but its fine as they'll be
             // within an accessible block.
-            const vec4 bv02 = load_b_vec4((j*p.batch_stride_b + b_offset + iybs + iqs) / 4);
-            const vec4 bv13 = load_b_vec4((j*p.batch_stride_b + b_offset + iybs + iqs + y_offset) / 4);
+            const vec4 bv02 = load_b_vec4((COL_B(j) + iybs + iqs) / 4);
+            const vec4 bv13 = load_b_vec4((COL_B(j) + iybs + iqs + y_offset) / 4);
             const vec4 bv0 = vec4(bv02.x, bv13.x, bv02.y, bv13.y);
             const vec4 bv1 = vec4(bv02.z, bv13.z, bv02.w, bv13.w);
 #else
-            const vec4 bv0 = load_b_vec4((j*p.batch_stride_b + b_offset + iybs + iqs) / 4);
-            const vec4 bv1 = load_b_vec4((j*p.batch_stride_b + b_offset + iybs + iqs) / 4 + 1);
+            const vec4 bv0 = load_b_vec4((COL_B(j) + iybs + iqs) / 4);
+            const vec4 bv1 = load_b_vec4((COL_B(j) + iybs + iqs) / 4 + 1);
 #endif
             FLOAT_TYPE rowtmp = dot(bv0, v);
             rowtmp += dot(bv1, v2);
@@ -150,7 +162,7 @@ void iter_aligned_nonquant(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint
 }
 #endif
 
-void accumulate(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const uint num_rows, const uint tid, const bool is_aligned_nonquant, const uint col0) {
+void accumulate(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const uint num_rows, const uint tid, const bool is_aligned_nonquant, const uint col0, const uint nc) {
     uint num_iters = p.ncols / (KPI * BLOCK_SIZE);
     if (num_iters * KPI * BLOCK_SIZE + KPI*tid < p.ncols) {
         num_iters++;
@@ -185,7 +197,7 @@ void accumulate(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row,
     while (i < unrolled_iters) {
         // Manually partially unroll the loop
         [[unroll]] for (uint k = 0; k < unroll_count; ++k) {
-            iter(temp, first_row, num_rows, tid, i*KPI, false, col0);
+            iter(temp, first_row, num_rows, tid, i*KPI, false, col0, nc);
             i++;
         }
     }
@@ -217,7 +229,7 @@ void accumulate(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row,
     while (i < unrolled_iters) {
         // Manually partially unroll the loop
         [[unroll]] for (uint k = 0; k < unroll_count; ++k) {
-            iter(temp, first_row, num_rows, tid, i*KPI, false, col0);
+            iter(temp, first_row, num_rows, tid, i*KPI, false, col0, nc);
             i++;
         }
     }
@@ -234,7 +246,7 @@ void accumulate(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row,
     } else {
 #endif
     while (i < num_iters) {
-        iter(temp, first_row, num_rows, tid, i*KPI, true, col0);
+        iter(temp, first_row, num_rows, tid, i*KPI, true, col0, nc);
         i++;
     }
 #if K_PER_ITER == 4
@@ -246,6 +258,11 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     const uint tid = gl_LocalInvocationID.x;
 
     get_offsets(a_offset, b_offset, d_offset);
+#ifdef MUL_MAT_ID
+    if (DEDUP_T > 0 && dedup_dup) {
+        return; // uniform: the whole workgroup leaves before any barrier
+    }
+#endif
     const bool is_aligned_nonquant =
         p.batch_stride_b % 4 == 0 && p.ncols % 4 == 0 &&
         a_offset % 4 == 0 && b_offset % 4 == 0 &&
@@ -261,11 +278,25 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
         }
     }
 
+#ifdef MUL_MAT_ID
+    if (DEDUP_T > 0) {
+        // one instantiation of the loops per column count (DEDUP_MAX_T <= COL_CHUNK: one chunk)
+        if (dedup_ncols <= 1) {
+            accumulate(temp, first_row, num_rows, tid, is_aligned_nonquant, 0, 1);
+        } else if (dedup_ncols == 2) {
+            accumulate(temp, first_row, num_rows, tid, is_aligned_nonquant, 0, 2);
+        } else if (dedup_ncols == 3) {
+            accumulate(temp, first_row, num_rows, tid, is_aligned_nonquant, 0, 3);
+        } else {
+            accumulate(temp, first_row, num_rows, tid, is_aligned_nonquant, 0, NUM_COLS);
+        }
+    } else
+#endif
     if (COL_CHUNK >= NUM_COLS) {
-        accumulate(temp, first_row, num_rows, tid, is_aligned_nonquant, 0);
+        accumulate(temp, first_row, num_rows, tid, is_aligned_nonquant, 0, NUM_COLS);
     } else {
         [[unroll]] for (uint c = 0; c < NUM_COLS; c += COL_CHUNK)
-            accumulate(temp, first_row, num_rows, tid, is_aligned_nonquant, c);
+            accumulate(temp, first_row, num_rows, tid, is_aligned_nonquant, c, NUM_COLS);
     }
 
     reduce_result(temp, d_offset, first_row, num_rows, tid);

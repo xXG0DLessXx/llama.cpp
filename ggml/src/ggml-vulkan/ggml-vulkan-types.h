@@ -1013,6 +1013,8 @@ struct vk_device_struct {
     vk_mat_vec_pipelines pipeline_dequant_mul_mat_vec_f16[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_mat_vec_pipelines pipeline_dequant_mul_mat_vec_q8_1[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_mat_vec_input_pipelines pipeline_dequant_mul_mat_vec_id_f32_bf16[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+    // MUL_MAT_ID mat-vec with expert dedup over 2..4 tokens (DEDUP_T, see mul_mat_vec_base.glsl), f32 B and D
+    vk_pipeline pipeline_dequant_mul_mat_vec_id_dedup[GGML_TYPE_COUNT][5];
     vk_mat_vec_pipelines pipeline_dequant_mul_mat_vec_id_q8_1[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
 
     vk_mat_vec_input_pipelines pipeline_mul_mat_vec_p021_f16[p021_max_gqa_ratio];

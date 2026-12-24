@@ -6,6 +6,9 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #endif
+#if defined(MUL_MAT_ID) && USE_SUBGROUP_ADD_NO_SHMEM
+#extension GL_KHR_shader_subgroup_ballot : require
+#endif
 
 #ifdef MUL_MAT_ID
 #define EXPERT_COUNT 8
@@ -51,10 +54,131 @@ layout (push_constant) uniform parameter
 #ifdef MUL_MAT_ID
 uint expert_id;
 bool expert_skip; // an id of -1 skips the slot, the result row is zeroed
+
+// Expert dedup for a few tokens (speculative-decoding verify batches), DEDUP_T = number of tokens.
+// One dispatch over all (token, slot) pairs, workgroup y is the pair. The first pair that uses an expert computes
+// its rows for every token that routes to it, so the expert's weights are read once per batch; later pairs with the
+// same expert exit. The tokens that use the expert are packed into columns 0 .. dedup_ncols-1, and the main loop is
+// instantiated per column count (mul_mat_vec.comp), so the inner loop has no per-column branch.
+// The host uses this only when B is shared by the slots (ne11 == 1) and nothing is fused.
+// In this mode the expert_i1 push constant is the ids row stride and ids_row_offset is the ids base offset.
+layout (constant_id = 6) const uint DEDUP_T = 0;  // 4 is COL_CHUNK, 5 is KSTEP (mul_mat_vec.comp)
+#define DEDUP_MAX_T 4
+bool dedup_dup;                // another workgroup computes this pair's expert
+uint dedup_ncols;              // the number of tokens (columns) this workgroup computes
+uint dedup_tok[DEDUP_MAX_T];   // the token of column c
+uint dedup_slot[DEDUP_MAX_T];  // the slot of this expert in the token of column c
+
+// constant indices only, a dynamic index can move the arrays to memory
+uint dedup_tok_of(const uint c) {
+    uint r = 0;
+    [[unroll]] for (uint k = 0; k < DEDUP_MAX_T; ++k) {
+        if (k == c) {
+            r = dedup_tok[k];
+        }
+    }
+    return r;
+}
+uint dedup_slot_of(const uint c) {
+    uint r = 0;
+    [[unroll]] for (uint k = 0; k < DEDUP_MAX_T; ++k) {
+        if (k == c) {
+            r = dedup_slot[k];
+        }
+    }
+    return r;
+}
 #endif
 
 void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
 #ifdef MUL_MAT_ID
+    if (DEDUP_T > 0) {
+        const uint pair = gl_WorkGroupID.y;
+        const uint nbi1 = p.expert_i1;
+        const uint t0   = pair / p.nei0;
+        const uint s0   = pair % p.nei0;
+        const int  x    = data_ids[p.ids_row_offset + t0 * nbi1 + s0];
+
+        // A repeated expert within one token (not produced by top-k routing, but allowed) computes only its own pair.
+#if USE_SUBGROUP_ADD_NO_SHMEM
+        // The workgroup is one subgroup and the host keeps n_tokens * nei0 <= 32: lane l loads the id of pair l, and
+        // one ballot gives every pair that uses x. Bits t*nei0 .. t*nei0+nei0-1 are token t.
+        const uint lane = gl_SubgroupInvocationID;
+        const uint n_pairs = DEDUP_T * p.nei0;
+        const int  xl = lane < n_pairs ? data_ids[p.ids_row_offset + (lane / p.nei0) * nbi1 + lane % p.nei0] : -2;
+        const uint match = subgroupBallot(xl == x).x;
+        const uint row_bits = (1u << p.nei0) - 1u;
+        const bool own_only = x == -1 || (((match >> (t0 * p.nei0)) & ((1u << s0) - 1u)) != 0);
+        dedup_dup = !own_only && (match & ((1u << (t0 * p.nei0)) - 1u)) != 0;
+        dedup_ncols = 0;
+        [[unroll]] for (uint j = 0; j < DEDUP_MAX_T; ++j) {
+            const uint row = j < DEDUP_T ? ((match >> (j * p.nei0)) & row_bits) : 0u;
+            int s = -1;
+            if (own_only) {
+                s = j == t0 ? int(s0) : -1;
+            } else if (row != 0) {
+                s = findLSB(row);
+            }
+            if (s >= 0) {
+                [[unroll]] for (uint c = 0; c < DEDUP_MAX_T; ++c) {
+                    if (c == dedup_ncols) {
+                        dedup_tok[c]  = j;
+                        dedup_slot[c] = uint(s);
+                    }
+                }
+                dedup_ncols++;
+            }
+        }
+#else
+        bool first_in_row = true;
+        for (uint k = 0; k < s0; ++k) {
+            if (data_ids[p.ids_row_offset + t0 * nbi1 + k] == x) {
+                first_in_row = false;
+            }
+        }
+        const bool own_only = x == -1 || !first_in_row;
+        dedup_dup = false;
+        if (!own_only) {
+            for (uint t = 0; t < t0; ++t) {
+                for (uint k = 0; k < p.nei0; ++k) {
+                    if (data_ids[p.ids_row_offset + t * nbi1 + k] == x) {
+                        dedup_dup = true;
+                    }
+                }
+            }
+        }
+        dedup_ncols = 0;
+        [[unroll]] for (uint j = 0; j < DEDUP_MAX_T; ++j) {
+            int s = -1;
+            if (j < DEDUP_T) {
+                if (own_only) {
+                    s = j == t0 ? int(s0) : -1;
+                } else {
+                    for (uint k = p.nei0; k > 0; --k) { // ends on the first slot that uses x
+                        if (data_ids[p.ids_row_offset + j * nbi1 + k - 1] == x) {
+                            s = int(k - 1);
+                        }
+                    }
+                }
+            }
+            if (s >= 0) {
+                [[unroll]] for (uint c = 0; c < DEDUP_MAX_T; ++c) {
+                    if (c == dedup_ncols) {
+                        dedup_tok[c]  = j;
+                        dedup_slot[c] = uint(s);
+                    }
+                }
+                dedup_ncols++;
+            }
+        }
+#endif
+        expert_skip = x == -1;
+        expert_id   = expert_skip ? 0 : uint(x);
+        a_offset = expert_id * (p.batch_stride_a / QUANT_K);
+        b_offset = 0; // column c reads token dedup_tok[c]
+        d_offset = 0;
+        return;
+    }
     const uint expert_i0 = gl_WorkGroupID.y;
 #else
     const uint batch_idx = gl_WorkGroupID.y + p.base_work_group_y;
@@ -114,6 +238,15 @@ layout (constant_id = 4) const uint COL_CHUNK = 8;
 
 // Applies the weight scale to the result for column j and row first_row + n, and stores it.
 void store_output(const uint j, const uint n, const uint d_offset, const uint first_row, FLOAT_TYPE value) {
+#ifdef MUL_MAT_ID
+    if (DEDUP_T > 0) {
+        if (j < dedup_ncols) {
+            store_result(dedup_slot_of(j) * p.stride_d + dedup_tok_of(j) * p.batch_stride_d + first_row + n,
+                         expert_skip ? FLOAT_TYPE(0) : value);
+        }
+        return;
+    }
+#endif
     APPLY_WEIGHT_SCALE(value, first_row + n);
 #ifdef MUL_MAT_ID
     if (expert_skip) {

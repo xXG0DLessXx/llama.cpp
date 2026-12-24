@@ -1436,6 +1436,15 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, type_b, 512, 1, 2048, {1, 1}, {1, 1}, {0, 1, 2, 3}, 2056));
     }
 
+    // a few tokens with a broadcast b: shared experts across tokens (Vulkan expert dedup), skipped ids, row tails
+    for (int64_t n : {2, 3, 4}) {
+        for (auto nm_nu : {std::pair<int, int>{128, 8}, {8, 8}, {4, 2}, {2, 2}}) {
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0, GGML_TYPE_F32, nm_nu.first, nm_nu.second, true, 1408, n, 2816));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0, GGML_TYPE_F32, nm_nu.first, nm_nu.second, true, 1408, n, 2816, 0, false, true));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0, GGML_TYPE_F32, nm_nu.first, nm_nu.second, true, 100, n, 256, 0, true, false));
+        }
+    }
+
     for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F8_E4M3}) {
         for (int64_t n : {1, 9}) {
             test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 4, 2, false, 32, n, 32, 0, false, true, 3));
@@ -2505,6 +2514,13 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
 #endif
 
 void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    // MoE gate+up of a speculative verify batch (Gemma 4 26B-A4B shapes): 128 experts (little sharing), 16 (much)
+    for (int n : {1, 2, 3, 4}) {
+        for (int nm : {128, 16}) {
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0, GGML_TYPE_F32, nm, 8, true, 1408, n, 2816));
+        }
+    }
+
     // NemoChonk hyper-connection shapes: n = n_embd (3072) x n_tokens (1 = decode, 512 = one prefill ubatch)
     for (int64_t n : {3072, 3072*512}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32, 1, n, 3, {1, 1}, {1, 1})); // read
