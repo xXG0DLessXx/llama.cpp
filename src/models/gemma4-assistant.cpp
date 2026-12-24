@@ -18,7 +18,7 @@ void llama_model_gemma4_assistant::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_VALUE_LENGTH_SWA,   hparams.n_embd_head_v_swa);
 }
 
-void llama_model_gemma4_assistant::load_arch_tensors(llama_model_loader &) {
+void llama_model_gemma4_assistant::load_arch_tensors(llama_model_loader & ml) {
     LLAMA_LOAD_LOCALS;
 
     if (n_embd_head_k != n_embd_head_v) {
@@ -32,7 +32,19 @@ void llama_model_gemma4_assistant::load_arch_tensors(llama_model_loader &) {
     }
 
     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, 0);
-    output   = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
+
+    // optional draft-vocab trim: output.weight holds only the rows of the d2t token ids (e.g. the most frequent ones),
+    // so drafting reads a fraction of the tied embedding matrix. The target still verifies against its full vocabulary.
+    const ggml_tensor * d2t_meta = ml.get_tensor_meta("d2t");
+    if (d2t_meta) {
+        const int64_t n_vocab_draft = d2t_meta->ne[0];
+        d2t    = create_tensor(tn(LLM_TENSOR_D2T), { n_vocab_draft }, 0);
+        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab_draft }, 0);
+        LLAMA_LOG_INFO("%s: Gemma 4 assistant using d2t draft-vocab trim (draft_vocab_size = %lld)\n",
+                __func__, (long long) n_vocab_draft);
+    } else {
+        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
+    }
 
     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), { n_embd }, 0);
 
@@ -203,6 +215,20 @@ llama_model_gemma4_assistant::graph::graph(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
 
     ggml_tensor * logits = build_lora_mm(model.output, cur);
+
+    if (model.d2t) {
+        const int64_t n_vocab_draft = logits->ne[0];
+        const int64_t n_outputs     = logits->ne[1];
+        const int64_t n_vocab_full  = (int64_t) model.vocab.n_tokens();
+
+        GGML_ASSERT(model.d2t->ne[0] == n_vocab_draft);
+
+        ggml_tensor * full = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab_full, n_outputs), -INFINITY);
+        logits = ggml_set_rows(ctx0, full,
+                ggml_reshape_3d(ctx0, logits,    1,             n_vocab_draft, n_outputs),
+                ggml_reshape_3d(ctx0, model.d2t, n_vocab_draft, 1,             1));
+        logits = ggml_reshape_2d(ctx0, logits, n_vocab_full, n_outputs);
+    }
     cb(logits, "result_output", -1);
     res->t_logits = logits;
 
