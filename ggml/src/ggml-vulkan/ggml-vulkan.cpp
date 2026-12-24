@@ -1458,6 +1458,20 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
         result.block_rows = std::min(result.block_rows, max_rows);
     }
 
+    // GCN (wave64) prompt processing with large heads: 16 rows x d_split 8 keeps 4 x HSV/8 output values per
+    // thread; at head size 512 that spills ~1100 VGPRs and runs at ~6% of peak (Gemma 4 global layers). More
+    // threads per row (d_split 16) keep it in registers: 3.9x on a Vega 8 (gfx90c). At head size 256, 8 rows
+    // per workgroup (2 subgroups per SIMD instead of 1) are 12% faster.
+    if (device->architecture == AMD_GCN && n_rows > 8 && hsk == hsv && result.row_split == 4 && !result.q_in_regs &&
+        result.block_rows == 16 && result.subgroup_size == 64) {
+        if (hsk >= 512) {
+            result.d_split = 16;
+        } else if (hsk >= 256) {
+            result.block_rows = 8;
+        }
+        result.workgroup_size = std::min(result.workgroup_size, result.block_cols * result.d_split * result.row_split);
+    }
+
     // On AMD RDNA, for small head sizes and big batch size the shader uses few registers, so too many subgroups get scheduled
     // at once and end up thrashing the cache. Fix this by setting a large (unused) shmem buffer that reduces occupancy.
     // This targets an occupancy of 4 subgroups per SIMD.
