@@ -79,6 +79,9 @@ struct server_context {
     // terminate main loop (will unblock start_loop), readers waiting for a result get an error
     void terminate();
 
+    // --slot-persist: save slot 0 for the next start (call after start_loop() returns)
+    void slot_persist_save();
+
     // get the underlaying llama_context, can return nullptr if sleeping
     // not thread-safe, should only be used from the main thread
     llama_context * get_llama_context() const;

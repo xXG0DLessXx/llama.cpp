@@ -1259,6 +1259,146 @@ private:
         prompt_cache->flush_to_disk();
     }
 
+    // save a slot (prompt tokens, KV state, context checkpoints, draft state) to a file
+    // the KV state is streamed from the backend, so large prompts need little host memory
+    bool slot_save_file(server_slot & slot, const std::string & filepath, size_t & n_bytes, std::string & err) {
+        std::vector<char> packed;
+        try {
+            packed = slot.prompt.tokens.serialize();
+        } catch (const std::exception & e) {
+            err = e.what();
+            return false;
+        }
+
+        GGML_ASSERT(packed.size() % sizeof(llama_token) == 0);
+        const size_t nwrite = llama_state_seq_save_file(
+            ctx_tgt, filepath.c_str(), slot.id,
+            reinterpret_cast<const llama_token *>(packed.data()), packed.size() / sizeof(llama_token));
+        if (nwrite == 0) {
+            err = "Unable to save slot";
+            return false;
+        }
+
+        size_t nwrite_ckpt = 0;
+        if (!save_slot_checkpoints(filepath, slot, nwrite_ckpt)) {
+            err = "Unable to save slot: incomplete context checkpoints";
+            return false;
+        }
+
+        size_t nwrite_dft = 0;
+        if (!save_slot_draft(filepath, slot, nwrite_dft)) {
+            err = "Unable to save slot: incomplete draft state";
+            return false;
+        }
+
+        n_bytes = nwrite + nwrite_ckpt + nwrite_dft;
+        return true;
+    }
+
+    // restore a slot saved with slot_save_file(); on failure the slot is cleared
+    bool slot_restore_file(server_slot & slot, const std::string & filepath, size_t & n_bytes, std::string & err) {
+        size_t nread = 0;
+        try {
+            size_t n_packed = 0;
+            llama_tokens packed;
+            nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot.id, nullptr, 0, &n_packed);
+            if (nread != 0) {
+                packed.resize(std::max<size_t>(1, n_packed));
+                nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot.id, packed.data(), packed.size(), &n_packed);
+            }
+            if (nread == 0) {
+                throw std::runtime_error("No available space in KV cache or invalid slot save file");
+            }
+            packed.resize(n_packed);
+
+            server_tokens restored = server_tokens::deserialize(packed, mctx != nullptr);
+
+            if (restored.size() > (size_t) slot.n_ctx) {
+                throw std::runtime_error("Restored prompt does not fit in the slot context");
+            }
+
+            if (!restored.validate(ctx_tgt)) {
+                throw std::runtime_error("Invalid tokens in slot save file");
+            }
+
+            slot.prompt.clear();
+            slot.prompt.tokens = std::move(restored);
+        } catch (const std::exception & e) {
+            slot.prompt_clear();
+            err = e.what();
+            return false;
+        }
+
+        // nread is the end offset of the llama state payload within the file
+        const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, slot);
+        const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, slot);
+
+        n_bytes = nread + nread_ckpt + nread_dft;
+        return true;
+    }
+
+    // --slot-persist: slot 0 is kept in <slot-save-path>/<model name>.slot while the model is unloaded or asleep
+    std::string slot_persist_path() const {
+        if (!params_base.slot_persist || params_base.slot_save_path.empty()) {
+            return "";
+        }
+        std::string name = model_name.empty() ? std::string("model") : model_name;
+        for (char & c : name) {
+            if (!(std::isalnum((unsigned char) c) || c == '.' || c == '-' || c == '_')) {
+                c = '_';
+            }
+        }
+        return params_base.slot_save_path + name + ".slot";
+    }
+
+    void slot_persist_save() {
+        const std::string path = slot_persist_path();
+        if (path.empty() || ctx_tgt == nullptr || slots.empty()) {
+            return;
+        }
+        server_slot & slot = slots[0];
+        const size_t n_tokens = slot.prompt.tokens.size();
+        if (slot.is_processing() || n_tokens < (size_t) std::max(1, params_base.cache_disk_min_tokens)) {
+            return; // keep the previous file: a short prompt is quick to process again
+        }
+        const int64_t t_start = ggml_time_us();
+        const std::string path_tmp = path + ".tmp";
+        size_t n_bytes = 0;
+        std::string err;
+        if (!slot_save_file(slot, path_tmp, n_bytes, err)) {
+            SRV_WRN("slot persist: failed to save %zu tokens: %s\n", n_tokens, err.c_str());
+            std::remove(path_tmp.c_str());
+            return;
+        }
+        if (std::rename(path_tmp.c_str(), path.c_str()) != 0) {
+            SRV_WRN("slot persist: failed to rename '%s'\n", path_tmp.c_str());
+            std::remove(path_tmp.c_str());
+            return;
+        }
+        SRV_INF("slot persist: saved %zu tokens, %.1f MiB in %.1f s to '%s'\n", n_tokens,
+                n_bytes / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1e6, path.c_str());
+    }
+
+    void slot_persist_restore() {
+        const std::string path = slot_persist_path();
+        if (path.empty() || ctx_tgt == nullptr || slots.empty()) {
+            return;
+        }
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(path, ec)) {
+            return;
+        }
+        const int64_t t_start = ggml_time_us();
+        size_t n_bytes = 0;
+        std::string err;
+        if (!slot_restore_file(slots[0], path, n_bytes, err)) {
+            SRV_WRN("slot persist: failed to restore '%s': %s\n", path.c_str(), err.c_str());
+            return;
+        }
+        SRV_INF("slot persist: restored %zu tokens, %.1f MiB in %.1f s from '%s'\n", slots[0].prompt.tokens.size(),
+                n_bytes / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1e6, path.c_str());
+    }
+
     void destroy() {
         flush_prompt_cache();
 
@@ -1285,6 +1425,7 @@ private:
                 // note: for sleeping == false, event is emitted by load_model()
             }
             SRV_INF("%s", "server is entering sleeping state\n");
+            slot_persist_save();
             destroy();
         } else {
             SRV_INF("%s", "server is exiting sleeping state\n");
@@ -1836,8 +1977,14 @@ private:
         params = params_base;
 
         if (!is_resume) {
-            return init();
+            if (!init()) {
+                return false;
+            }
+            slot_persist_restore();
+            return true;
         }
+
+        slot_persist_restore();
 
         if (callback_state) {
             callback_state(SERVER_STATE_READY, {});
@@ -3572,32 +3719,10 @@ private:
                     std::string filename = task.slot_action.filename;
                     std::string filepath = task.slot_action.filepath;
 
-                    std::vector<char> packed;
-                    try {
-                        packed = slot->prompt.tokens.serialize();
-                    } catch (const std::exception & err) {
-                        send_error(task, err.what(), ERROR_TYPE_NOT_SUPPORTED);
-                        break;
-                    }
-
-                    GGML_ASSERT(packed.size() % sizeof(llama_token) == 0);
-                    const size_t nwrite = llama_state_seq_save_file(
-                        ctx_tgt, filepath.c_str(), slot->id,
-                        reinterpret_cast<const llama_token *>(packed.data()), packed.size() / sizeof(llama_token));
-                    if (nwrite == 0) {
-                        send_error(task, "Unable to save slot", ERROR_TYPE_SERVER);
-                        break;
-                    }
-
-                    size_t nwrite_ckpt = 0;
-                    if (!save_slot_checkpoints(filepath, *slot, nwrite_ckpt)) {
-                        send_error(task, "Unable to save slot: incomplete context checkpoints", ERROR_TYPE_SERVER);
-                        break;
-                    }
-
-                    size_t nwrite_dft = 0;
-                    if (!save_slot_draft(filepath, *slot, nwrite_dft)) {
-                        send_error(task, "Unable to save slot: incomplete draft state", ERROR_TYPE_SERVER);
+                    size_t n_bytes = 0;
+                    std::string err;
+                    if (!slot_save_file(*slot, filepath, n_bytes, err)) {
+                        send_error(task, err, err.rfind("Unable", 0) == 0 ? ERROR_TYPE_SERVER : ERROR_TYPE_NOT_SUPPORTED);
                         break;
                     }
 
@@ -3610,7 +3735,7 @@ private:
                     res->filename = filename;
                     res->is_save  = true;
                     res->n_tokens = slot->prompt.tokens.size();
-                    res->n_bytes  = nwrite + nwrite_ckpt + nwrite_dft;
+                    res->n_bytes  = n_bytes;
                     res->t_ms     = t_save_ms;
                     queue_results.send(std::move(res));
                 } break;
@@ -3634,41 +3759,12 @@ private:
                     std::string filename = task.slot_action.filename;
                     std::string filepath = task.slot_action.filepath;
 
-                    size_t nread = 0;
-                    try {
-                        size_t n_packed = 0;
-                        llama_tokens packed;
-                        nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->id, nullptr, 0, &n_packed);
-                        if (nread != 0) {
-                            packed.resize(std::max<size_t>(1, n_packed));
-                            nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->id, packed.data(), packed.size(), &n_packed);
-                        }
-                        if (nread == 0) {
-                            throw std::runtime_error("No available space in KV cache or invalid slot save file");
-                        }
-                        packed.resize(n_packed);
-
-                        server_tokens restored = server_tokens::deserialize(packed, mctx != nullptr);
-
-                        if (restored.size() > (size_t) slot->n_ctx) {
-                            throw std::runtime_error("Restored prompt does not fit in the slot context");
-                        }
-
-                        if (!restored.validate(ctx_tgt)) {
-                            throw std::runtime_error("Invalid tokens in slot save file");
-                        }
-
-                        slot->prompt.clear();
-                        slot->prompt.tokens = std::move(restored);
-                    } catch (const std::exception & err) {
-                        slot->prompt_clear();
-                        send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);
+                    size_t n_bytes = 0;
+                    std::string err;
+                    if (!slot_restore_file(*slot, filepath, n_bytes, err)) {
+                        send_error(task, std::string("Unable to restore slot: ") + err, ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
-
-                    // nread is the end offset of the llama state payload within the file
-                    const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
-                    const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot);
 
                     const int64_t t_end = ggml_time_us();
                     const double t_restore_ms = (t_end - t_start) / 1000.0;
@@ -3679,7 +3775,7 @@ private:
                     res->filename = filename;
                     res->is_save  = false;
                     res->n_tokens = slot->prompt.tokens.size();
-                    res->n_bytes  = nread + nread_ckpt + nread_dft;
+                    res->n_bytes  = n_bytes;
                     res->t_ms     = t_restore_ms;
                     queue_results.send(std::move(res));
                 } break;
@@ -5671,6 +5767,10 @@ bool server_context::load_model(common_params & params) {
 void server_context::start_loop() {
     auto & params = impl->params_base;
     impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000);
+}
+
+void server_context::slot_persist_save() {
+    impl->slot_persist_save();
 }
 
 void server_context::terminate() {

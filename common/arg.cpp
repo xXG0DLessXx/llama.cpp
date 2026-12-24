@@ -3872,6 +3872,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SLOT_SAVE_PATH"));
     add_opt(common_arg(
+        {"--slot-persist"},
+        "keep slot 0 across model unloads, sleep and restarts: save it to --slot-save-path when the model is unloaded\n"
+        "or goes to sleep, and restore it when the model is loaded again (needs --slot-save-path; prompts shorter\n"
+        "than --cache-disk-min-tokens are not saved)",
+        [](common_params & params) {
+            params.slot_persist = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SLOT_PERSIST"));
+    add_opt(common_arg(
         {"--media-path"}, "PATH",
         "directory for loading local media files; files can be accessed via file:// URLs using relative paths (default: disabled)",
         [](common_params & params, const std::string & value) {
