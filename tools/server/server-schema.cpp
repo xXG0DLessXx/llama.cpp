@@ -1,5 +1,7 @@
 #include "server-schema.h"
 
+#include <algorithm>
+
 #include "json-schema-to-grammar.h"
 
 #include <unordered_set>
@@ -400,10 +402,16 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
         }));
 
     add((new field_json("logit_bias"))
-        ->set_desc("Modify the likelihood of specific tokens. Accepts an array of [token, bias] pairs or an object mapping token to bias. Use false as bias to ban a token")
+        ->set_desc("Modify the likelihood of specific tokens. Accepts an array of [token, bias] pairs or an object mapping token to bias. Use false as bias to ban a token. Server defaults (--logit-bias) stay in effect; a token given here replaces its default (0 removes it)")
         ->set_handler([&](field_eval_context & ctx, const json & data) {
             GGML_ASSERT(ctx.vocab != nullptr);
-            ctx.params.sampling.logit_bias.clear();
+            // keep the server defaults (--logit-bias); a token named in the request replaces its default
+            auto & lb_out = ctx.params.sampling.logit_bias;
+            auto set_bias = [&lb_out](llama_token tok, float bias) {
+                lb_out.erase(std::remove_if(lb_out.begin(), lb_out.end(),
+                    [tok](const llama_logit_bias & b) { return b.token == tok; }), lb_out.end());
+                lb_out.push_back({tok, bias});
+            };
             const auto & logit_bias = data.at("logit_bias");
             const int n_vocab = llama_vocab_n_tokens(ctx.vocab);
             auto parse_bias = [](const json & v, float & bias) -> bool {
@@ -418,10 +426,10 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
                     if (!parse_bias(el[1], bias)) continue;
                     if (el[0].is_number_integer()) {
                         llama_token tok = el[0].get<llama_token>();
-                        if (tok >= 0 && tok < n_vocab) ctx.params.sampling.logit_bias.push_back({tok, bias});
+                        if (tok >= 0 && tok < n_vocab) set_bias(tok, bias);
                     } else if (el[0].is_string()) {
                         for (auto tok : common_tokenize(ctx.vocab, el[0].get<std::string>(), false))
-                            ctx.params.sampling.logit_bias.push_back({tok, bias});
+                            set_bias(tok, bias);
                     }
                 }
             } else if (logit_bias.is_object()) {
@@ -431,10 +439,10 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
                     char * end;
                     llama_token tok = strtol(el.key().c_str(), &end, 10);
                     if (*end == 0) {
-                        if (tok >= 0 && tok < n_vocab) ctx.params.sampling.logit_bias.push_back({tok, bias});
+                        if (tok >= 0 && tok < n_vocab) set_bias(tok, bias);
                     } else {
                         for (auto t : common_tokenize(ctx.vocab, el.key(), false))
-                            ctx.params.sampling.logit_bias.push_back({t, bias});
+                            set_bias(t, bias);
                     }
                 }
             }

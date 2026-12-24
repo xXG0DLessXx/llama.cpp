@@ -2354,24 +2354,32 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_sampling());
     add_opt(common_arg(
-        {"-l", "--logit-bias"}, "TOKEN_ID(+/-)BIAS",
+        {"-l", "--logit-bias"}, "TOKEN_ID(+/-)BIAS[,...]",
         "modifies the likelihood of token appearing in the completion,\n"
         "i.e. `--logit-bias 15043+1` to increase likelihood of token ' Hello',\n"
-        "or `--logit-bias 15043-1` to decrease likelihood of token ' Hello'",
+        "or `--logit-bias 15043-1` to decrease likelihood of token ' Hello';\n"
+        "a comma-separated list sets several tokens at once (e.g. in a models preset)",
         [](common_params & params, const std::string & value) {
-            std::stringstream ss(value);
-            llama_token key;
-            char sign;
-            std::string value_str;
-            try {
-                if (ss >> key && ss >> sign && std::getline(ss, value_str) && (sign == '+' || sign == '-')) {
-                    const float bias = std::stof(value_str) * ((sign == '-') ? -1.0f : 1.0f);
-                    params.sampling.logit_bias.push_back({key, bias});
-                } else {
+            std::stringstream list(value);
+            std::string item;
+            while (std::getline(list, item, ',')) {
+                if (item.find_first_not_of(" \t") == std::string::npos) {
+                    continue;
+                }
+                std::stringstream ss(item);
+                llama_token key;
+                char sign;
+                std::string value_str;
+                try {
+                    if (ss >> key && ss >> sign && std::getline(ss, value_str) && (sign == '+' || sign == '-')) {
+                        const float bias = std::stof(value_str) * ((sign == '-') ? -1.0f : 1.0f);
+                        params.sampling.logit_bias.push_back({key, bias});
+                    } else {
+                        throw std::invalid_argument("invalid input format");
+                    }
+                } catch (const std::exception&) {
                     throw std::invalid_argument("invalid input format");
                 }
-            } catch (const std::exception&) {
-                throw std::invalid_argument("invalid input format");
             }
         }
     ).set_sampling());
