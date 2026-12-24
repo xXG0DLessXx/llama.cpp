@@ -13,6 +13,12 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 #define K_PER_ITER 4
 #endif
 
+// Quantized types: each invocation handles KSTEP consecutive groups of K_PER_ITER values of the same block per
+// iteration, with one block scale load per row. More work per invocation helps short rows on devices with few
+// compute units (Vega 7: k=2816). KSTEP * K_PER_ITER must divide QUANT_K, so the groups stay inside one block.
+layout (constant_id = 5) const uint KSTEP = 1;  // 3 is B_IS_BF16 (mul_mat_vec_iface.glsl), 4 is COL_CHUNK
+const uint KPI = K_PER_ITER * KSTEP;
+
 
 uint a_offset, b_offset, d_offset, y_offset;
 
@@ -46,16 +52,18 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
 {
 #if K_PER_ITER == 8
     // Loop rows outside and columns inside, so each A block is dequantized once for all columns.
-    const uint col = i*BLOCK_SIZE + K_PER_ITER*tid;
-    const uint iqs = (col%QUANT_K)/QUANT_R; // quant index
+    const uint col = i*BLOCK_SIZE + KPI*tid;
+    const uint iqs0 = (col%QUANT_K)/QUANT_R; // quant index
     const uint iybs = col - col%QUANT_K; // y block start index
     uint ibi = first_row*p.ncols;
     [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
         const uint ib = (ibi + col)/QUANT_K; // block index
         ibi += n + 1 < num_rows ? p.ncols : 0;
+        const vec2 dm = get_dm(ib, a_offset);
+        [[unroll]] for (uint s = 0; s < KSTEP; ++s) {
+        const uint iqs = iqs0 + s*(K_PER_ITER/QUANT_R);
         vec4 v = dequantize4(ib, iqs, a_offset);
         vec4 v2 = dequantize4(ib, iqs+(4/QUANT_R), a_offset);
-        const vec2 dm = get_dm(ib, a_offset);
         if (dm.y != 0) { // quant has min component
             v = v * dm.x + dm.y;
             v2 = v2 * dm.x + dm.y;
@@ -77,6 +85,7 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
             if (dm.y == 0)
                 rowtmp *= dm.x;
             temp[j][n] += rowtmp;
+        }
         }
     }
 #else
@@ -142,8 +151,8 @@ void iter_aligned_nonquant(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint
 #endif
 
 void accumulate(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const uint num_rows, const uint tid, const bool is_aligned_nonquant, const uint col0) {
-    uint num_iters = p.ncols / (K_PER_ITER * BLOCK_SIZE);
-    if (num_iters * K_PER_ITER * BLOCK_SIZE + K_PER_ITER*tid < p.ncols) {
+    uint num_iters = p.ncols / (KPI * BLOCK_SIZE);
+    if (num_iters * KPI * BLOCK_SIZE + KPI*tid < p.ncols) {
         num_iters++;
     }
     uint i = 0;
@@ -176,7 +185,7 @@ void accumulate(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row,
     while (i < unrolled_iters) {
         // Manually partially unroll the loop
         [[unroll]] for (uint k = 0; k < unroll_count; ++k) {
-            iter(temp, first_row, num_rows, tid, i*K_PER_ITER, false, col0);
+            iter(temp, first_row, num_rows, tid, i*KPI, false, col0);
             i++;
         }
     }
@@ -208,7 +217,7 @@ void accumulate(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row,
     while (i < unrolled_iters) {
         // Manually partially unroll the loop
         [[unroll]] for (uint k = 0; k < unroll_count; ++k) {
-            iter(temp, first_row, num_rows, tid, i*K_PER_ITER, false, col0);
+            iter(temp, first_row, num_rows, tid, i*KPI, false, col0);
             i++;
         }
     }
@@ -225,7 +234,7 @@ void accumulate(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row,
     } else {
 #endif
     while (i < num_iters) {
-        iter(temp, first_row, num_rows, tid, i*K_PER_ITER, true, col0);
+        iter(temp, first_row, num_rows, tid, i*KPI, true, col0);
         i++;
     }
 #if K_PER_ITER == 4
