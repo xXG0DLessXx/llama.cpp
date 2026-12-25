@@ -2769,6 +2769,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 // matmul on a Vega 8). MUL_MAT_ID gets a 64x32 tile for the 32-block quants below. BK is unchanged.
                 m_warptile_mmq = { 128, 64, 64, 32, 16, 32, 2, 2, 4, 1, 16 };
                 gcn_mmqid_bn32 = true;
+                device->mmid_tile_by_rows_per_expert = true;
             }
         } else if (device->vendor_id == VK_VENDOR_ID_AMD && ggml_vk_amd_large_tile_supported(device)) {
             // This is intentionally using tx_m values, slight performance increase
@@ -10500,12 +10501,25 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 
     const bool batch_aligned = ggml_vk_matmul_batch_aligned(ctx->device, qx_needs_dequant ? f16_type : src0->type, y_kernel_type,
                                                             ne02, stride_batch_x, ne12, stride_batch_y);
-    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, y_kernel_type, ne01, nei1, true));
+    const uint32_t rows_per_expert = uint32_t(CEIL_DIV(nei0 * nei1, n_as));
+    // GCN iGPUs: with many experts (e.g. top-8 of 256) each expert gets few rows of a prompt batch, and the large
+    // tile chosen by the batch size is mostly empty. The types with the narrow medium tile keep the batch size.
+    uint32_t sel_n = nei1;
+    if (ctx->device->mmid_tile_by_rows_per_expert) {
+        switch (src0->type) {
+            case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1: case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1:
+            case GGML_TYPE_Q8_0: case GGML_TYPE_IQ4_NL:
+                break;
+            default:
+                sel_n = std::min<uint32_t>(nei1, rows_per_expert);
+                break;
+        }
+    }
+    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, y_kernel_type, ne01, sel_n, true));
     const bool aligned = quantize_y_fp8 ? ggml_vk_fp8_a_aligned(ctx->device, src0, fp8_a_index_size) :
                                         !quantize_y && ne10 == kpad && ne01 > 8 && nei1 > 8 && batch_aligned;
 
-    const uint32_t rows_per_expert = uint32_t(CEIL_DIV(nei0 * nei1, n_as));
-    vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, y_kernel_type, ne01, nei1, aligned, true, false, rows_per_expert);
+    vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, y_kernel_type, ne01, sel_n, aligned, true, false, rows_per_expert);
 
     const uint32_t bn = pipeline->wg_denoms[1];
     const uint64_t max_tiles = ggml_vk_mul_mat_id_max_tiles(n_as, nei0 * nei1, bn);

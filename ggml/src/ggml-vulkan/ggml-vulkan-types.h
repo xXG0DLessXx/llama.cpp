@@ -1266,6 +1266,8 @@ struct vk_device_struct {
     bool xe_fa_prefill_support {};
     bool xe_fa_decode_support {};
     bool disable_narrow_mul_mat;
+    // GCN iGPUs: MUL_MAT_ID tiles of the types without the narrow tile are chosen by the rows per expert
+    bool mmid_tile_by_rows_per_expert {};
 
     std::unique_ptr<vk_memory_logger> memory_logger;
 
