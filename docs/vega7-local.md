@@ -42,8 +42,15 @@ change behaviour on AMD GCN; other GPUs keep upstream behaviour unless noted.
   up the windowed drafter (1.65 -> 0.64 ms) but slowed the normal case (verify +2 %, drafter +8-18 %); the row-list
   window above gets the gain without touching the kernels.
 
+- Upstream PRs tested on this GPU (Qwen4 / Gemma 4) and not taken: #35618 (GATED_DELTA_NET one reduction per token:
+  no change on GCN), #34291 (MMVQ with emulated int dot: Gemma 26B tg -1.9 %, Qwen4 Q5_K -9..-54 %), #34721 (q8_0 more
+  rows when n > 1: op +2..13 %, model level within noise), #35757 tile shapes (Gemma Q4_0 -24..-28 %; only its tile
+  selection is taken, see above), #34959 (Qwen4 two prompt tokens per row list: pp +6.7 % but changes outputs, KLD
+  0.019; the row-list prefill result depends on the group size in general), #35706 (q6_K scales: < 0.2 % of a token),
+  #34352 / #34121 (iq4_nl: no such tensors in these models).
+
 ## Not in this branch
 
-The server builds release b13665 plus these changes as patches (with small context adjustments); its deployment
-files, model presets and measurements live with the server (README, BENCHMARK,
-OPTIMIZATION-LOG).
+The branch is based on release b13713. The server builds that release plus these commits as patches made
+1:1 with `git format-patch` (no hand ports); its deployment files, model presets and measurements live with the
+server (README, BENCHMARK, OPTIMIZATION-LOG).
