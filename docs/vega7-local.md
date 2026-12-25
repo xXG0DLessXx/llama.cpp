@@ -1,0 +1,39 @@
+# Branch `vega7-local-llm`: llama.cpp on AMD GCN iGPUs (Radeon Vega, gfx90c)
+
+Changes made for a home server with a Ryzen 7430U APU (Radeon Vega 7, wave64 GCN, no matrix cores, Mesa RADV),
+running Gemma 4 26B-A4B / E4B and Qwen3.6-35B-A3B in `llama-server` router mode. Developed on a Vega 8 laptop
+(same gfx90c family), verified on the server. Every commit message carries its measurements. Most changes only
+change behaviour on AMD GCN; other GPUs keep upstream behaviour unless noted.
+
+## Commits (oldest first)
+
+| Commit | What | Effect (measured) |
+|---|---|---|
+| vulkan: wave64-aware MoE gate+up fusion | K split over 128 lanes per row; dense gate+up unfused on wave64 | gemma-4 26B tg 13.8 -> 14.4 t/s |
+| vulkan: 8 rows per subgroup for the fused MoE down+sum | more work per subgroup on wave64 | generation |
+| vulkan: KSTEP for the q4_0 mat-vec on GCN | more work per invocation | generation |
+| server: GET /models without the API key | model list readable without the key (router mode) | - |
+| gemma4-assistant: optional d2t draft-vocab trim | MTP drafter with a trimmed output layer (`d2t` tensor) | +3.4 % generation |
+| vulkan: expert dedup for small MUL_MAT_ID mat-vec batches | 2-4 token verify batches read each shared expert once | +3 %, greedy output identical |
+| common, server: list-valued --logit-bias | comma-separated `--logit-bias` (usable in presets); request `logit_bias` keeps server defaults | anti-slop biases |
+| vulkan: GCN scalar FA layouts for large heads | head size 512: d_split 16 (old layout spilled ~1100 VGPRs **and computed wrong results**, KLD 0.04); 256: 8 rows | FA 112 -> 432 GFLOPS; prompt reading at 20-46K context ~3x |
+| server: --slot-persist | slot 0 saved on sleep/exit, restored on load (streamed, little RAM) | 27K-token prompt back in ~1 s instead of ~7 min |
+| vulkan: 24-row FA tile for 17-24 rows at head size 512 | 3-token MTP verify x GQA 8 in one tile | verify FA -24 %, +19-31 % from 2K context |
+| vulkan: GGML_VK_F32ACC | opt-in full f32 accumulation in mul_mm | KLD vs f32 0.080 -> 0.033, prompt -20..-29 % |
+| vulkan: GCN FA layouts for head sizes 128 and 64 | diffusion-model attention shapes | +47 % / +12 % kernel |
+| vulkan: chunked accumulation in the f16acc mul_mm path | f16 per K block, f32 across blocks (all non-coopmat GPUs) | KLD 0.037 at ~fp16 speed |
+
+## How changes were checked
+
+- `test-backend-ops` for the touched ops (FLASH_ATTN_EXT 6421/6421, MUL_MAT 3703/3703, MUL_MAT_ID 1816/1816).
+- **KLD against exact references** with `llama-perplexity --kl-divergence`: a `-fa off` run, and a full-f32 run
+  (`GGML_VK_DISABLE_F16=1`, `-fa off`). The test suite's tolerances missed both precision problems above.
+- Interleaved A/B timings with repetitions (laptop clocks vary ~20 % between runs), final numbers on the server.
+- Note: on kernel 7.0 the amdgpu compute watchdog is ~2 s; long single dispatches (prompt processing at large
+  context and ubatch) reset the GPU on the laptop, not on the server's kernel 6.8.
+
+## Not in this branch
+
+The server builds release b13665 plus these changes as patches (with small context adjustments); its deployment
+files, model presets and measurements live with the server (README, BENCHMARK,
+OPTIMIZATION-LOG).
