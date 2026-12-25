@@ -217,7 +217,8 @@ public:
     static uint32_t get_n_kv_slices(const llama_ubatch & ubatch);
 
     // padded length of the longest cell list of the slices; 0 if kv_rows are not used (multiple streams)
-    uint32_t get_n_kv_rows(const llama_ubatch & ubatch) const;
+    // n_swa_mask > 0: list only the cells inside that window (non-SWA cache, see set_input_attn_mask)
+    uint32_t get_n_kv_rows(const llama_ubatch & ubatch, uint32_t n_swa_mask = 0) const;
 
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
@@ -263,7 +264,8 @@ public:
 
     void set_input_k_shift(ggml_tensor * dst) const;
 
-    void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
+    // n_swa_mask > 0: build the mask of a non-SWA cache with a sliding window of that size (mask only, cells untouched)
+    void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn, uint32_t n_swa_mask = 0) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
     // pools of kpool consecutive tokens of a sequence, in the order of their positions, for a pooled indexer (hy_v4_flash)
@@ -460,6 +462,7 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
+    uint32_t get_n_kv_rows(uint32_t n_swa_mask) const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;
@@ -493,7 +496,8 @@ public:
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
     void set_input_k_shift   (ggml_tensor * dst) const;
-    void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
+    // n_swa_mask > 0: build the mask of a non-SWA cache with a sliding window of that size (mask only, cells untouched)
+    void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn, uint32_t n_swa_mask = 0) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, uint32_t kpool) const;

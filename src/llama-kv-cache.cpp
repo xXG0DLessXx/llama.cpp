@@ -1527,7 +1527,7 @@ static std::vector<llama_kv_rows_slice> get_kv_rows_slices(const llama_ubatch & 
     return res;
 }
 
-uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
+uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch, uint32_t n_swa_mask) const {
     if (n_stream != 1) {
         return 0;
     }
@@ -1540,7 +1540,8 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
     uint32_t n_max = 0;
 
-    const auto slices = get_kv_rows_slices(ubatch, n_slices, n_swa, swa_type);
+    const bool win = n_swa_mask > 0 && swa_type == LLAMA_SWA_TYPE_NONE;
+    const auto slices = get_kv_rows_slices(ubatch, n_slices, win ? n_swa_mask : n_swa, win ? LLAMA_SWA_TYPE_STANDARD : swa_type);
 
     for (uint32_t s = 0; s < n_slices; ++s) {
         // a cell shared by several sequences of the slice is counted once per sequence, an upper bound is enough
@@ -2054,7 +2055,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     }
 }
 
-void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
+void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn, uint32_t n_swa_mask) const {
     // fill the cell rows of each slice
     if (attn_mask.rows && attn_mask.rows->buffer) {
         GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.rows->buffer));
@@ -2066,7 +2067,8 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         const auto & cells = v_cells[0];
         int32_t * data = (int32_t *) attn_mask.rows->data;
 
-        cells.get_seq_cells(get_kv_rows_slices(*ubatch, n_slices, n_swa, swa_type), data, n_rows);
+        const bool win = n_swa_mask > 0 && swa_type == LLAMA_SWA_TYPE_NONE;
+        cells.get_seq_cells(get_kv_rows_slices(*ubatch, n_slices, win ? n_swa_mask : n_swa, win ? LLAMA_SWA_TYPE_STANDARD : swa_type), data, n_rows);
     }
 
     // the mask is left unallocated when the graph only stores K/V without attending
@@ -2106,8 +2108,8 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             /*.ubatch           =*/ ubatch,
             /*.v_cells          =*/ v_cells,
             /*.seq_to_stream    =*/ seq_to_stream,
-            /*.n_swa            =*/ n_swa,
-            /*.swa_type         =*/ swa_type,
+            /*.n_swa            =*/ (n_swa_mask > 0 && swa_type == LLAMA_SWA_TYPE_NONE) ? n_swa_mask : n_swa,
+            /*.swa_type         =*/ (n_swa_mask > 0 && swa_type == LLAMA_SWA_TYPE_NONE) ? LLAMA_SWA_TYPE_STANDARD : swa_type,
             /*.n_kv             =*/ n_kv,
             /*.n_stream         =*/ n_stream,
             /*.n_tps            =*/ n_tps,
@@ -3358,6 +3360,11 @@ uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
 }
 
+uint32_t llama_kv_cache_context::get_n_kv_rows(uint32_t n_swa_mask) const {
+    // without ubatches (graph reserve) the full size is the worst case
+    return n_swa_mask == 0 || n_kv_rows == 0 || ubatches.empty() ? n_kv_rows : kv->get_n_kv_rows(ubatches[i_cur], n_swa_mask);
+}
+
 ggml_type llama_kv_cache_context::type_k() const {
     return kv->type_k();
 }
@@ -3418,8 +3425,8 @@ void llama_kv_cache_context::set_input_v_idxs(ggml_tensor * dst, const llama_uba
     kv->set_input_v_idxs(dst, ubatch, sinfos[i_cur]);
 }
 
-void llama_kv_cache_context::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
-    kv->set_input_attn_mask(attn_mask, ubatch, causal_attn);
+void llama_kv_cache_context::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn, uint32_t n_swa_mask) const {
+    kv->set_input_attn_mask(attn_mask, ubatch, causal_attn, n_swa_mask);
 }
 
 void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {

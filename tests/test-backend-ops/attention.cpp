@@ -475,8 +475,8 @@ struct test_flash_attn_ext_swa : public test_flash_attn_ext {
     const int64_t pos_shift;
     const bool hole_blocks;
 
-    test_flash_attn_ext_swa(int64_t nh, int64_t gqa, int64_t kv, int64_t nb, int64_t n_swa, int64_t pos_shift = 0, bool hole_blocks = false)
-        : test_flash_attn_ext(128, 128, nh, {gqa, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}),
+    test_flash_attn_ext_swa(int64_t nh, int64_t gqa, int64_t kv, int64_t nb, int64_t n_swa, int64_t pos_shift = 0, bool hole_blocks = false, int64_t hs = 128)
+        : test_flash_attn_ext(hs, hs, nh, {gqa, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}),
           n_swa(n_swa), pos_shift(pos_shift), hole_blocks(hole_blocks) {
         GGML_ASSERT(kv > 0 && nb > 0 && nb <= kv);
         GGML_ASSERT(n_swa >= 0 && n_swa <= kv && pos_shift >= 0 && pos_shift < kv);
@@ -1941,6 +1941,15 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_flash_attn_ext_swa(2, gqa, 2560, 4,  512, 129, true));
     }
     test_cases.emplace_back(new test_flash_attn_ext_swa(2, 6, 2048, 8, 512, 129));
+    // single-token decode over a long mask (draft context with a window on its full-attention layer):
+    // mask-opt block skipping and the split-K interleave on GCN
+    for (int64_t kv : { 4352, 22016 }) {
+        for (int64_t win : { (int64_t) 2048, kv }) {
+            test_cases.emplace_back(new test_flash_attn_ext_swa(2, 8, kv, 1, win, 0, false, 512));
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_swa(2, 8, kv, 1, 2048, 777, true, 512));
+        test_cases.emplace_back(new test_flash_attn_ext_swa(2, 8, kv, 3, 2048, 0, false, 512));
+    }
 
     // sparse mask with large batch size
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
