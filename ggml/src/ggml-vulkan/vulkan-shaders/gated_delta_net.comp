@@ -22,6 +22,8 @@ layout(constant_id = 5) const uint REPLAY = 0;
 // Columns that each group of LANES_PER_COLUMN lanes processes. They share the q and k loads.
 layout(constant_id = 6) const uint COLS_PER_LANE = 1;
 layout(constant_id = 7) const bool SINGLE_REDUCTION = true;
+// 1: the final state goes to binding 11 (the destination of a fused CPY into the recurrent state cache)
+layout(constant_id = 8) const uint STATE_OUT = 0;
 
 const uint COLS_PER_WG = SUBGROUP_SIZE / LANES_PER_COLUMN * COLS_PER_LANE;
 const uint ROWS_PER_LANE = S_V / LANES_PER_COLUMN;
@@ -78,6 +80,7 @@ layout(binding = 7)  readonly buffer PKBuf    { FLOAT_TYPE data_pk[];    };
 layout(binding = 8)  readonly buffer PVBuf    { FLOAT_TYPE data_pv[];    };
 layout(binding = 9)  readonly buffer PGBBuf   { FLOAT_TYPE data_pgb[];   };
 layout(binding = 10) readonly buffer NRepBuf  { int        data_n_rep[]; };
+layout(binding = 11) writeonly buffer SOutBuf { FLOAT_TYPE data_sout[]; };
 
 #if defined(DATA_A_BF16)
 FLOAT_TYPE load_q(uint i) { return bf16_to_fp32(uint32_t(data_q[i])); }
@@ -166,6 +169,14 @@ FLOAT_TYPE reduce_partial(FLOAT_TYPE partial) {
     }
 }
 
+void store_state(const uint idx, const FLOAT_TYPE val) {
+    if (STATE_OUT != 0) {
+        data_sout[idx] = val;
+    } else {
+        data_dst[s_off + idx] = val;
+    }
+}
+
 void main() {
     const uint head_id = gl_WorkGroupID.x;
     const uint seq_id = gl_WorkGroupID.y;
@@ -236,7 +247,7 @@ void main() {
         if (keep != 0) {
             [[unroll]] for (uint c = 0; c < COLS_PER_LANE; c++) {
                 [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-                    data_dst[s_off + state_out_base + (col0 + c) * S_V + row_index(r, lane)] = s_shard[c][r];
+                    store_state(state_out_base + (col0 + c) * S_V + row_index(r, lane), s_shard[c][r]);
                 }
             }
         }
@@ -341,7 +352,7 @@ void main() {
     if (K == 1u && !(REPLAY != 0 && keep != 0)) {
         [[unroll]] for (uint c = 0; c < COLS_PER_LANE; c++) {
             [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-                data_dst[s_off + state_out_base + (col0 + c) * S_V + row_index(r, lane)] = s_shard[c][r];
+                store_state(state_out_base + (col0 + c) * S_V + row_index(r, lane), s_shard[c][r]);
             }
         }
     }

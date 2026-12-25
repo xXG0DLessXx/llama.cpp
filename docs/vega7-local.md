@@ -23,6 +23,7 @@ change behaviour on AMD GCN; other GPUs keep upstream behaviour unless noted.
 | vulkan: chunked accumulation in the f16acc mul_mm path | f16 per K block, f32 across blocks (all non-coopmat GPUs) | KLD 0.037 at ~fp16 speed |
 | speculative: --spec-draft-global-window | MTP drafter's full-attention layer only reads the last N cached positions (row list, not just the mask); the target still verifies every token | drafter global FA 5.1 -> 0.5 ms/step at 22K; server +1.5 % at 28K, +3.6 % at 58K (N = 2048), ±0 short |
 | vulkan: GCN iGPU matmul tiles for prompt processing | medium quant tile 64x64 on 128 invocations (2x4 per sub-tile); 64x32 MUL_MAT_ID tile for Q4_0/Q4_1/Q5_x/Q8_0/IQ4_NL | pp512 26B +19 %, E4B +13 %, results unchanged (same KLD) |
+| vulkan: fuse GATED_DELTA_NET with the CPY of its state | delta-net decode/verify (< 64 tokens): the shader writes the final state straight into the state cache, no 2 MiB copy per layer (all GPUs) | Qwen4-35B-A3B decode +3..5 %, MTP +3 %, output bit-identical |
 
 ## How changes were checked
 

@@ -344,6 +344,74 @@ struct test_gated_delta_net : public test_case {
     }
 };
 
+// GGML_OP_GATED_DELTA_NET followed by the CPY of the final state into a state cache, as delta-net models store it
+// (fused by the Vulkan backend). in_place: the input state is the same cache row that the new state is copied to.
+// The result is the attention output and the stored state, so that both halves of the fusion are checked.
+struct test_gated_delta_net_state_cpy : public test_case {
+    const int64_t head_count;
+    const int64_t head_size;
+    const int64_t n_seq_tokens;
+    const int64_t n_seqs;
+    const bool    in_place;
+
+    std::string vars() override {
+        return VARS_TO_STR5(head_count, head_size, n_seq_tokens, n_seqs, in_place);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GATED_DELTA_NET_CPY";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_gated_delta_net_state_cpy(int64_t head_count = 4, int64_t head_size = 64, int64_t n_seq_tokens = 1,
+                                   int64_t n_seqs = 1, bool in_place = false)
+        : head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), in_place(in_place) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t S = head_size, H = head_count;
+        const int64_t n_embd_s = S * S * H;
+        ggml_tensor * q    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H, n_seq_tokens, n_seqs);
+        ggml_tensor * k    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H, n_seq_tokens, n_seqs);
+        ggml_tensor * v    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H, n_seq_tokens, n_seqs);
+        ggml_tensor * g    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, n_seq_tokens, n_seqs);
+        ggml_tensor * beta = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, n_seq_tokens, n_seqs);
+        // the cache has a spare row before the rows of this ubatch
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd_s, n_seqs + 1);
+        ggml_set_name(g, "g");
+        ggml_set_name(beta, "beta");
+        ggml_tensor * rows = ggml_view_2d(ctx, cache, n_embd_s, n_seqs, cache->nb[1], cache->nb[1]);
+        ggml_tensor * state;
+        if (in_place) {
+            state = ggml_reshape_4d(ctx, rows, S, S, H, n_seqs);
+        } else {
+            state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, S, H, n_seqs);
+        }
+        q = ggml_l2_norm(ctx, q, 1e-6f);
+        k = ggml_l2_norm(ctx, k, 1e-6f);
+        ggml_tensor * out = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
+        ggml_tensor * attn = ggml_view_1d(ctx, out, S * H * n_seq_tokens * n_seqs, 0);
+        ggml_tensor * new_state = ggml_view_2d(ctx, out, n_embd_s, n_seqs, n_embd_s * sizeof(float),
+                                               S * H * n_seq_tokens * n_seqs * sizeof(float));
+        ggml_tensor * stored = ggml_cpy(ctx, new_state, rows);
+        return ggml_concat(ctx, attn, ggml_view_1d(ctx, stored, n_embd_s * n_seqs, 0), 0);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) { continue; }
+            if (strcmp(t->name, "g") == 0) {
+                init_tensor_uniform(t, -20.0f, -1e-4f);
+            } else if (strcmp(t->name, "beta") == 0) {
+                init_tensor_uniform(t, 0.0f, 1.0f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_GATED_DELTA_NET with a replay of pending tokens (ggml_gated_delta_net_replay)
 struct test_gated_delta_net_replay : public test_case {
     const int64_t head_count; // k heads
@@ -623,6 +691,12 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_gla(GGML_TYPE_F32, 32, 64, 128, 4));
 
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1));
+    for (bool in_place : {false, true}) {
+        test_cases.emplace_back(new test_gated_delta_net_state_cpy(4, 64, 1, 1, in_place));
+        test_cases.emplace_back(new test_gated_delta_net_state_cpy(4, 128, 3, 2, in_place));
+        test_cases.emplace_back(new test_gated_delta_net_state_cpy(32, 128, 1, 1, in_place));
+        test_cases.emplace_back(new test_gated_delta_net_state_cpy(8, 32, 2, 3, in_place));
+    }
     // BF16 q, k, v: one token at a time and the chunked kernel (both with a strided v), KDA, replay (KDA too) with both
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 2, 2, true, false, false, false, false, false, -20.0f, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 2, 1, false, true, false, false, false, false, -20.0f, GGML_TYPE_BF16));

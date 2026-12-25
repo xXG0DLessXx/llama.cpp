@@ -5434,6 +5434,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                         ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net[si][kda][rep][bf16],
                             name.c_str(), gdn_len[bf16], gdn_data[bf16], "main", 11, sizeof(vk_op_gated_delta_net_push_constants),
                             wg_denoms, {S_V, kda, gdn_subgroup_size, lanes_per_column, uint32_t(packed_rows), rep, cols_per_lane, uint32_t(single_reduction)}, 1, true, use_subgroup_ops, gdn_subgroup_size);
+                        ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net_sout[si][kda][rep][bf16],
+                            (name + "_sout").c_str(), gdn_len[bf16], gdn_data[bf16], "main", 12, sizeof(vk_op_gated_delta_net_push_constants),
+                            wg_denoms, {S_V, kda, gdn_subgroup_size, lanes_per_column, uint32_t(packed_rows), rep, cols_per_lane, uint32_t(single_reduction), 1u}, 1, true, use_subgroup_ops, gdn_subgroup_size);
                     }
                 }
             }
@@ -14754,7 +14757,7 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
         pc, {n_tiles_kv, n_tiles_t, n_streams});
 }
 
-void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst, const ggml_tensor * state_dst) {
     const ggml_tensor * src_q     = dst->src[0];
     const ggml_tensor * src_k     = dst->src[1];
     const ggml_tensor * src_v     = dst->src[2];
@@ -14816,6 +14819,13 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
         : use_v32 ? cm_v32
         : (use_cm ? cm
                    : ggml_vk_op_get_pipeline(ctx, dst->src[0], dst->src[1], dst->src[2], dst, dst->op));
+    if (state_dst) {
+        // fused CPY of the final state (see ggml_vk_can_fuse_gdn_cpy): the scalar shader writes it to binding 11
+        GGML_ASSERT(!use_cm);
+        const uint32_t kda = (src_g->ne[0] == (int64_t)S_v) ? 1 : 0;
+        const uint32_t si = S_v == 16 ? 0 : S_v == 32 ? 1 : S_v == 64 ? 2 : 3;
+        pipeline = ctx->device->pipeline_gated_delta_net_sout[si][kda][replay ? 1 : 0][bf16];
+    }
     GGML_ASSERT(pipeline != nullptr);
 
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
@@ -14901,6 +14911,11 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
     } else if (use_cm && !replay) {
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
             {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], dst_buf},
+            pc, groups);
+    } else if (state_dst) {
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+            {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], dst_buf,
+             src_buf[6], src_buf[7], src_buf[8], src_buf[9], ggml_vk_tensor_subbuffer(ctx, state_dst)},
             pc, groups);
     } else {
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
@@ -17513,7 +17528,8 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         break;
 
     case GGML_OP_GATED_DELTA_NET:
-        ggml_vk_gated_delta_net(ctx, compute_ctx, node);
+        ggml_vk_gated_delta_net(ctx, compute_ctx, node,
+            ctx->fused_gdn_cpy ? cgraph->nodes[node_idx + ctx->num_additional_fused_ops] : nullptr);
 
         break;
 
@@ -18815,6 +18831,69 @@ bool ggml_vk_can_fuse_topk_qsa(ggml_backend_vk_context * ctx, const struct ggml_
     return true;
 }
 
+// GATED_DELTA_NET followed by the CPY of its final state into the recurrent state cache (delta-net models store
+// the state this way every ubatch). The scalar shader writes the state straight to the CPY destination. Only views
+// may sit between the two. Returns the number of additional fused nodes, 0 if the pattern does not match.
+int ggml_vk_can_fuse_gdn_cpy(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    static const bool disabled = getenv("GGML_VK_DISABLE_GDN_CPY_FUSION") != nullptr;
+    const ggml_tensor * gdn = cgraph->nodes[node_idx];
+    if (disabled || gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    const ggml_tensor * src_v = gdn->src[2];
+    const int64_t S_v = src_v->ne[0], H = src_v->ne[1], n_tokens = src_v->ne[2], n_seqs = src_v->ne[3];
+    // one state slot, and the scalar path (the chunked prefill shaders write the state themselves)
+    if (ggml_get_op_params_i32(gdn, 0) != 1 || n_tokens >= 64 ||
+        (S_v != 16 && S_v != 32 && S_v != 64 && S_v != 128)) {
+        return 0;
+    }
+    const size_t state_offs = (size_t)(S_v * H * n_tokens * n_seqs) * sizeof(float);
+    const int64_t state_n   = S_v * S_v * H * n_seqs;
+    int cpy_idx = -1;
+    // the graph has the views of the layer in between (the state cache row, the attention output, ...)
+    for (int j = node_idx + 1; j < cgraph->n_nodes && j <= node_idx + 12; ++j) {
+        const ggml_tensor * node = cgraph->nodes[j];
+        if (node->op == GGML_OP_CPY) {
+            cpy_idx = j;
+            break;
+        }
+        if (!ggml_op_is_empty(node->op)) {
+            return 0;
+        }
+    }
+    if (cpy_idx < 0) {
+        return 0;
+    }
+    const ggml_tensor * cpy = cgraph->nodes[cpy_idx];
+    const ggml_tensor * sview = cpy->src[0];
+    if (sview->view_src != gdn || sview->view_offs != state_offs || sview->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(sview) || ggml_nelements(sview) != state_n ||
+        cpy->type != GGML_TYPE_F32 || !ggml_is_contiguous(cpy) || ggml_nelements(cpy) != state_n ||
+        get_misalign_bytes(ctx, cpy) != 0 || !cpy->buffer || !ggml_backend_buffer_is_vk(cpy->buffer) ||
+        (sview->flags & GGML_TENSOR_FLAG_OUTPUT) || (gdn->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return 0;
+    }
+    // the fused shader does not store the state in the GDN result: nothing but the CPY may read that part
+    for (int j = 0; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * node = cgraph->nodes[j];
+        if (node == sview) {
+            continue;
+        }
+        if (node->view_src == gdn) {
+            if (node->view_offs + ggml_nbytes(node) > state_offs) {
+                return 0;
+            }
+            continue;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (node->src[s] == gdn || (node->src[s] == sview && node != cpy)) {
+                return 0;
+            }
+        }
+    }
+    return cpy_idx - node_idx;
+}
+
 bool ggml_vk_can_fuse_rope_set_rows(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
                                            int node_idx) {
     const ggml_tensor *rope = cgraph->nodes[node_idx + 0];
@@ -19458,6 +19537,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_topk_moe_scale = false;
         ctx->fused_topk_qsa = false;
         ctx->fused_hc_post_gate = false;
+        ctx->fused_gdn_cpy = false;
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
         ctx->fused_moe = VK_MOE_NONE;
         const char *fusion_string {};
@@ -19511,6 +19591,15 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 op_srcs_fused_elementwise[0] = false;
                 op_srcs_fused_elementwise[1] = true;
                 op_srcs_fused_elementwise[2] = true;
+            } else if (int n_gdn = ggml_vk_can_fuse_gdn_cpy(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = n_gdn;
+                ctx->fused_gdn_cpy = true;
+                // the attention output (the GDN result) is written too
+                ctx->fused_ops_write_mask |= 1;
+                fusion_string = "GDN_CPY";
+                // each invocation reads its part of the state before writing the same elements of the new state, so
+                // the state input may be the CPY destination itself
+                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, true);
             } else if (ggml_vk_can_fuse_hc_post_gate(cgraph, i)) {
                 ctx->num_additional_fused_ops = hc_post_gate_pattern.size() - 1;
                 ctx->fused_hc_post_gate = true;
@@ -19681,6 +19770,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                         if (cgraph->nodes[i + k] == dst && dst->op == GGML_OP_SET_ROWS && s == 2) {
                             continue;
                         }
+                        // Likewise the CPY result and its destination operand, and views only describe memory.
+                        if (ctx->fused_gdn_cpy && ((cgraph->nodes[i + k] == dst && dst->op == GGML_OP_CPY && s == 1) ||
+                                                   ggml_op_is_empty(cgraph->nodes[i + k]->op))) {
+                            continue;
+                        }
                         if (ggml_vk_tensors_overlap(src, dst, op_srcs_fused_elementwise[k])) {
                             bool found = false;
                             for (int n = 0; n < k; ++n) {
@@ -19703,6 +19797,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_topk_moe_scale = false;
                 ctx->fused_topk_qsa = false;
                 ctx->fused_hc_post_gate = false;
+                ctx->fused_gdn_cpy = false;
                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
                 ctx->fused_moe = VK_MOE_NONE;
                 fusion_string = nullptr;

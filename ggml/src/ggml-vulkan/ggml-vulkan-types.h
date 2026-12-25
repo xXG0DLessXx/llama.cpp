@@ -1182,6 +1182,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_lightning_indexer_f32[GGML_TYPE_COUNT];
     // [size_idx][kda][replay][bf16 q/k/v] where size_idx: 0=d16, 1=d32, 2=d64, 3=d128
     vk_pipeline pipeline_gated_delta_net[4][2][2][2];
+    // the same, with the final state written to binding 11 (fused CPY into the state cache)
+    vk_pipeline pipeline_gated_delta_net_sout[4][2][2][2];
     // [replay][bf16 q/k/v]
     vk_pipeline pipeline_gated_delta_net_cm[2][2];
     vk_pipeline pipeline_gated_delta_net_cm_v32[2][2];
@@ -1646,6 +1648,8 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
+    // GATED_DELTA_NET + the CPY of its final state into the recurrent state cache
+    bool fused_gdn_cpy {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
     vk_moe_fusion fused_moe {VK_MOE_NONE};
 
