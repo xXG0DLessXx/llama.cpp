@@ -22,6 +22,7 @@ change behaviour on AMD GCN; other GPUs keep upstream behaviour unless noted.
 | vulkan: GGML_VK_F32ACC | opt-in full f32 accumulation in mul_mm | KLD vs f32 0.080 -> 0.033, prompt -20..-29 % |
 | vulkan: GCN FA layouts for head sizes 128 and 64 | diffusion-model attention shapes | +47 % / +12 % kernel |
 | vulkan: chunked accumulation in the f16acc mul_mm path | f16 per K block, f32 across blocks (all non-coopmat GPUs) | KLD 0.037 at ~fp16 speed |
+| speculative: --spec-draft-global-window | MTP drafter's full-attention layer only reads the last N cached positions (row list, not just the mask); the target still verifies every token | drafter global FA 5.1 -> 0.5 ms/step at 22K; server +1.5 % at 28K, +3.6 % at 58K (N = 2048), ±0 short |
 
 ## How changes were checked
 
@@ -31,6 +32,13 @@ change behaviour on AMD GCN; other GPUs keep upstream behaviour unless noted.
 - Interleaved A/B timings with repetitions (laptop clocks vary ~20 % between runs), final numbers on the server.
 - Note: on kernel 7.0 the amdgpu compute watchdog is ~2 s; long single dispatches (prompt processing at large
   context and ubatch) reset the GPU on the laptop, not on the server's kernel 6.8.
+
+## Tried and rejected
+
+- 3 drafted tokens instead of 2 for Gemma 4 26B: about equal on short prompts, -2 % at 28K context.
+- Vulkan FA: skipping masked-out blocks for single-row masks plus interleaved split-K in the scalar shader. It sped
+  up the windowed drafter (1.65 -> 0.64 ms) but slowed the normal case (verify +2 %, drafter +8-18 %); the row-list
+  window above gets the gain without touching the kernels.
 
 ## Not in this branch
 
