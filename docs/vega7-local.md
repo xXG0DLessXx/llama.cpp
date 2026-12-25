@@ -12,7 +12,6 @@ change behaviour on AMD GCN; other GPUs keep upstream behaviour unless noted.
 | vulkan: wave64-aware MoE gate+up fusion | K split over 128 lanes per row; dense gate+up unfused on wave64 | gemma-4 26B tg 13.8 -> 14.4 t/s |
 | vulkan: 8 rows per subgroup for the fused MoE down+sum | more work per subgroup on wave64 | generation |
 | vulkan: KSTEP for the q4_0 mat-vec on GCN | more work per invocation | generation |
-| server: GET /models without the API key | model list readable without the key (router mode) | - |
 | gemma4-assistant: optional d2t draft-vocab trim | MTP drafter with a trimmed output layer (`d2t` tensor) | +3.4 % generation |
 | vulkan: expert dedup for small MUL_MAT_ID mat-vec batches | 2-4 token verify batches read each shared expert once | +3 %, greedy output identical |
 | common, server: list-valued --logit-bias | comma-separated `--logit-bias` (usable in presets); request `logit_bias` keeps server defaults | anti-slop biases |
