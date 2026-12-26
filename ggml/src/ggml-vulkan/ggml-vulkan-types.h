@@ -365,6 +365,8 @@ struct vk_matmul_pipeline_pair {
     vk_pipeline aligned_k_tail;
     uint32_t align;
     uint32_t narrow_n_max = 0;
+    uint32_t min_mn = 0;
+    uint32_t min_k = 0;
 };
 
 struct vk_tile_config {
@@ -372,6 +374,9 @@ struct vk_tile_config {
     std::array<uint32_t, 3> wg_denoms;
     uint32_t align;
     uint32_t narrow_n_max = 0;
+    // Non-coopmat selector: a large tile with these set is only used if m and n >= min_mn and k >= min_k.
+    uint32_t min_mn = 0;
+    uint32_t min_k = 0;
 };
 
 // Order of the Xe2 int8 coopmat tiles, matmul_id only has the first three
@@ -384,7 +389,7 @@ enum vk_xe2_mmq_tile : uint32_t {
 };
 
 using matmul_tile_selector_t = std::function<uint32_t(
-    ggml_type type_b, uint32_t m, uint32_t n, uint32_t rows_per_expert, uint32_t shader_core_count,
+    ggml_type type_b, uint32_t m, uint32_t n, uint32_t k, uint32_t rows_per_expert, uint32_t shader_core_count,
     const std::vector<vk_matmul_pipeline_pair>& configs)>;
 
 struct vk_device_struct;

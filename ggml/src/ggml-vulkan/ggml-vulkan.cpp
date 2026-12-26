@@ -2387,9 +2387,6 @@ static bool ggml_vk_amd_large_tile_supported(const vk_device& device, ggml_type 
         switch (type) {
             case GGML_TYPE_IQ2_S:
                 return is_int;
-            case GGML_TYPE_F16:
-                // Vega iGPUs: the 128x128 tile is 33-52 % faster than 64x64 for f16 weights at n >= 512 (Vega 8)
-                return device->uma && !is_int;
             case GGML_TYPE_COUNT: // Shader setup has no source type.
             case GGML_TYPE_IQ1_S:
             case GGML_TYPE_IQ1_M:
@@ -3317,6 +3314,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     vk_matmul_pipeline_pair pair{};
                     pair.align = tc.align;
                     pair.narrow_n_max = tc.narrow_n_max;
+                    pair.min_mn = tc.min_mn;
+                    pair.min_k = tc.min_k;
                     if (!key.stream_k) {
                         pair.unaligned = std::make_shared<vk_pipeline_struct>();
                     }
@@ -3893,11 +3892,23 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     } else
 #endif  // defined(VK_KHR_cooperative_matrix)
     {
+        // GCN iGPUs on RADV: for f16 weights x f32 activations (linear layers) the 128x128 tile takes 20-40 % less time
+        // than 64x64 at m, n >= 1024 and k >= 2048 (Vega 8), but up to 5 % slower at k <= 1536 and, depending on the
+        // shape, 4-70 % slower at n <= 768. f16 x f16 (im2col convolutions) keeps the 64x64 tile (2.3x slower there).
+        const bool gcn_f16_f32_large = device->architecture == AMD_GCN && device->driver_id == vk::DriverId::eMesaRadv &&
+                                       device->uma && !device->mul_mat_l[GGML_TYPE_F16] &&
+                                       ggml_vk_matmul_shmem_support(device, l_warptile, false, GGML_TYPE_F16);
         // Helper for subgroup path with dot2 selection and filtering
         auto sg_create = [&](vk_matmul_pipeline_key key, const std::vector<vk_tile_config>& tc_base,
                              const std::string& name, const vk_matmul_shaders& shaders, uint32_t pc_size, uint32_t pc,
                              uint32_t rsgs = 0) {
             auto tc = filter_tc(tc_base, key.type_a, key.mul_mat_id);
+            if (gcn_f16_f32_large && key.type_a == GGML_TYPE_F16 && key.type_b == GGML_TYPE_F32 && !key.mul_mat_id &&
+                tc.size() == 2 && tc_base.size() == 3) {
+                tc.push_back(tc_base[2]);
+                tc.back().min_mn = 1024;
+                tc.back().min_k  = 2048;
+            }
             if (!tc.empty()) create_mm_pipelines(key, tc, name, shaders, pc_size, pc,
                 [&](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_spec(wt, a); },
                 false, rsgs > 0, rsgs);
@@ -4126,7 +4137,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     // Set up tile selector functions, only when the device is created. Other threads may be using them after that.
     if (!requested && device->coopmat2) {
-        device->matmul_tile_selector = [](ggml_type /*type_b*/, uint32_t m, uint32_t n, uint32_t /*rows_per_expert*/, uint32_t shader_core_count,
+        device->matmul_tile_selector = [](ggml_type /*type_b*/, uint32_t m, uint32_t n, uint32_t /*k*/, uint32_t /*rows_per_expert*/, uint32_t shader_core_count,
                                           const std::vector<vk_matmul_pipeline_pair>& configs) -> uint32_t {
             if (configs.size() <= 1) return 0;
             for (uint32_t i = 0; i < configs.size(); ++i) {
@@ -4151,7 +4162,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             if (m > crossover_medium_m && n > crossover_medium_n) return 1;
             return 0;
         };
-        device->matmul_id_tile_selector = [](ggml_type /*type_b*/, uint32_t /*m*/, uint32_t n, uint32_t /*rows_per_expert*/, uint32_t /*shader_core_count*/,
+        device->matmul_id_tile_selector = [](ggml_type /*type_b*/, uint32_t /*m*/, uint32_t n, uint32_t /*k*/, uint32_t /*rows_per_expert*/, uint32_t /*shader_core_count*/,
                                              const std::vector<vk_matmul_pipeline_pair>& configs) -> uint32_t {
             if (configs.size() <= 1) return 0;
             uint32_t last = (uint32_t)configs.size() - 1;
@@ -4166,7 +4177,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             return 0;
         };
     } else if (!requested) {
-        device->matmul_tile_selector = [](ggml_type /*type_b*/, uint32_t m, uint32_t n, uint32_t /*rows_per_expert*/, uint32_t /*shader_core_count*/,
+        device->matmul_tile_selector = [](ggml_type /*type_b*/, uint32_t m, uint32_t n, uint32_t k, uint32_t /*rows_per_expert*/, uint32_t /*shader_core_count*/,
                                           const std::vector<vk_matmul_pipeline_pair>& configs) -> uint32_t {
             if (configs.size() <= 1) return 0;
             for (uint32_t i = 0; i < configs.size(); ++i) {
@@ -4174,6 +4185,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             }
             uint32_t last = (uint32_t)configs.size() - 1;
             while (last > 0 && configs[last].narrow_n_max != 0) --last;
+            if (last == 2 && (m < configs[2].min_mn || n < configs[2].min_mn || k < configs[2].min_k)) last = 1;
             if (last == 0 || m <= 32 || n <= 32) return 0;
             if (last == 1) return 1;
             if (m <= 64 || n <= 64) return 1;
@@ -4181,10 +4193,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         };
         device->matmul_id_tile_selector = device->matmul_tile_selector;
         if (cm1_int_xe2) {
-            device->matmul_tile_selector = [selector = device->matmul_tile_selector](ggml_type type_b, uint32_t m, uint32_t n, uint32_t rows_per_expert, uint32_t shader_core_count,
+            device->matmul_tile_selector = [selector = device->matmul_tile_selector](ggml_type type_b, uint32_t m, uint32_t n, uint32_t k, uint32_t rows_per_expert, uint32_t shader_core_count,
                                                                                      const std::vector<vk_matmul_pipeline_pair>& configs) -> uint32_t {
                 // the shared selector returns the last tile for large m and n
-                const uint32_t idx = selector(type_b, m, n, rows_per_expert, shader_core_count, configs);
+                const uint32_t idx = selector(type_b, m, n, k, rows_per_expert, shader_core_count, configs);
                 if (type_b != GGML_TYPE_Q8_1 || idx != XE2_MMQ_TILE_L_2X_SUBGROUPS) return idx;
                 const auto & l = configs[XE2_MMQ_TILE_L].unaligned->wg_denoms;
                 const auto & half = configs[XE2_MMQ_TILE_L_HALF_N].unaligned->wg_denoms;
@@ -4194,11 +4206,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 if (CEIL_DIV(m, l[0]) * CEIL_DIV(n, l[1]) <= shader_core_count) return XE2_MMQ_TILE_L_2X_SUBGROUPS;
                 return XE2_MMQ_TILE_L;
             };
-            device->matmul_id_tile_selector = [selector = device->matmul_id_tile_selector](ggml_type type_b, uint32_t m, uint32_t n, uint32_t rows_per_expert, uint32_t shader_core_count,
+            device->matmul_id_tile_selector = [selector = device->matmul_id_tile_selector](ggml_type type_b, uint32_t m, uint32_t n, uint32_t k, uint32_t rows_per_expert, uint32_t shader_core_count,
                                                                                            const std::vector<vk_matmul_pipeline_pair>& configs) -> uint32_t {
                 // the l tile would be mostly empty
                 if (type_b == GGML_TYPE_Q8_1 && n > 64 && m > 32 && rows_per_expert <= 16 && configs.size() > XE2_MMQ_TILE_M) return XE2_MMQ_TILE_M;
-                return selector(type_b, m, n, rows_per_expert, shader_core_count, configs);
+                return selector(type_b, m, n, k, rows_per_expert, shader_core_count, configs);
             };
         }
     }
@@ -8419,9 +8431,9 @@ static const std::vector<vk_matmul_pipeline_pair> * ggml_vk_get_mul_mat_mat_pipe
 
 static vk_pipeline ggml_vk_guess_matmul_pipeline_map(ggml_backend_vk_context * ctx,
         const std::vector<vk_matmul_pipeline_pair>& configs,
-        ggml_type type_b, uint32_t m, uint32_t n, bool aligned, bool mul_mat_id, bool aligned_k_tail = false, uint32_t rows_per_expert = 0) {
+        ggml_type type_b, uint32_t m, uint32_t n, uint32_t k, bool aligned, bool mul_mat_id, bool aligned_k_tail = false, uint32_t rows_per_expert = 0) {
     auto& selector = mul_mat_id ? ctx->device->matmul_id_tile_selector : ctx->device->matmul_tile_selector;
-    uint32_t idx = selector(type_b, m, n, rows_per_expert, ctx->device->shader_core_count, configs);
+    uint32_t idx = selector(type_b, m, n, k, rows_per_expert, ctx->device->shader_core_count, configs);
     if (idx >= configs.size()) idx = (uint32_t)configs.size() - 1;
     if (aligned && configs[idx].aligned) {
         return configs[idx].aligned;
@@ -8431,9 +8443,9 @@ static vk_pipeline ggml_vk_guess_matmul_pipeline_map(ggml_backend_vk_context * c
 
 static uint32_t ggml_vk_guess_matmul_pipeline_align_map(ggml_backend_vk_context * ctx,
         const std::vector<vk_matmul_pipeline_pair>& configs,
-        ggml_type type_b, uint32_t m, uint32_t n, bool mul_mat_id) {
+        ggml_type type_b, uint32_t m, uint32_t n, uint32_t k, bool mul_mat_id) {
     auto& selector = mul_mat_id ? ctx->device->matmul_id_tile_selector : ctx->device->matmul_tile_selector;
-    uint32_t idx = selector(type_b, m, n, 0, ctx->device->shader_core_count, configs);
+    uint32_t idx = selector(type_b, m, n, k, 0, ctx->device->shader_core_count, configs);
     if (idx >= configs.size()) idx = (uint32_t)configs.size() - 1;
     return configs[idx].align;
 }
@@ -8996,7 +9008,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const bool batch_aligned = ggml_vk_matmul_batch_aligned(ctx->device, mmp_type_a, mmp_type_b,
                                                             ne02*ne03, stride_batch_x, ne12*ne13, stride_batch_y);
     const bool can_align = !quantize_y && ne01 > 8 && ne11 > 8 && batch_aligned;
-    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, mmp_type_b, ne01, ne11, false));
+    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, mmp_type_b, ne01, ne11, ne10, false));
     const bool aligned = quantize_y_fp8 ? ggml_vk_fp8_a_aligned(ctx->device, src0, fp8_a_index_size) : can_align && ne10 == kpad;
     const bool aligned_k_tail = can_align && !ctx->device->coopmat2 && ctx->device->coopmat_support &&
                                 mmp_type_a == GGML_TYPE_F16 && ne10 % matmul_fp16_vector_width == 0;
@@ -9013,7 +9025,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     }
 
     const auto select_pipeline = [&](const std::vector<vk_matmul_pipeline_pair> & map) {
-        return narrow_fp8 ? map.front().aligned : ggml_vk_guess_matmul_pipeline_map(ctx, map, mmp_type_b, ne01, ne11, aligned, false, aligned_k_tail);
+        return narrow_fp8 ? map.front().aligned : ggml_vk_guess_matmul_pipeline_map(ctx, map, mmp_type_b, ne01, ne11, ne10, aligned, false, aligned_k_tail);
     };
     vk_pipeline pipeline = select_pipeline(*mmp_map);
 
@@ -10542,11 +10554,11 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
                 break;
         }
     }
-    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, y_kernel_type, ne01, sel_n, true));
+    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, y_kernel_type, ne01, sel_n, ne10, true));
     const bool aligned = quantize_y_fp8 ? ggml_vk_fp8_a_aligned(ctx->device, src0, fp8_a_index_size) :
                                         !quantize_y && ne10 == kpad && ne01 > 8 && nei1 > 8 && batch_aligned;
 
-    vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, y_kernel_type, ne01, sel_n, aligned, true, false, rows_per_expert);
+    vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, y_kernel_type, ne01, sel_n, ne10, aligned, true, false, rows_per_expert);
 
     const uint32_t bn = pipeline->wg_denoms[1];
     const uint64_t max_tiles = ggml_vk_mul_mat_id_max_tiles(n_as, nei0 * nei1, bn);
