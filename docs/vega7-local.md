@@ -28,6 +28,8 @@ change behaviour on AMD GCN; other GPUs keep upstream behaviour unless noted.
 | vulkan: K-quant mat-vec: skip the rows a row-group call does not own | upstream #35859 made short-row (k <= 256) K-quant mat-vec calls recompute a clamped row up to NUM_ROWS times; a uniform early exit restores the old work (all GPUs) | q6_K k=256 15.8 -> 7.0 ms/token, Qwen4-35B-A3B tg +9.7 % vs plain rebase |
 | vulkan: mat-vec shaders: straight-line code for a single column chunk | upstream #35859 wrapped the K-quant/IQ/TQ2_0 mat-vec loops in a column-chunk loop that compiles to slower code on GCN even when it runs once; one chunk now gets straight-line code (all GPUs, same arithmetic) | q5_K m=12288 k=2048 529 -> 406 us, iq4_xs MoE 568 -> 358 us; Qwen4 decode back to the b13713 fork speed |
 | gemma4-assistant: validate the d2t ids | a drafter with out-of-range d2t ids fails to load instead of writing outside the logits | no speed change |
+| vulkan: GCN scalar FA: split the softmax over the d_split lanes | head size 128, no mask: the 16 lanes sharing KV columns reduce-scatter the scores, compute max/exp once and gather P (was: every lane all of the softmax) | Anima DiT self-attention 562 -> 800 GFLOPS (+42 %), output NMSE unchanged |
+| vulkan: large matmul tile for f16 weights on GCN iGPUs | 128x128 mul_mm tile for f16 src0 on uma GCN (was 64x64), BK unchanged | DiT linears +33..48 %, outputs bit-identical |
 
 ## How changes were checked
 
