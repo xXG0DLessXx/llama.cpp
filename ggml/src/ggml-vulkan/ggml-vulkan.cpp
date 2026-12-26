@@ -1473,6 +1473,8 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
         } else if (hsk >= 128 && d_split_16_ok) {
             // 128 VGPRs instead of 256, 2 subgroups per SIMD: +35% (diffusion transformer self-attention)
             result.d_split = 16;
+            // Without a mask the 16 d_split lanes share the softmax instead of each computing all of it
+            result.split_softmax = true;
         }
         result.workgroup_size = std::min(result.workgroup_size, result.block_cols * result.d_split * result.row_split);
 
@@ -1703,6 +1705,27 @@ static constexpr uint32_t FA_FLAG_FP8 = 4096;
 // cm1: flash_attn_cm1_tile_reuse shader
 static constexpr uint32_t FA_FLAG_TILE_REUSE = 8192;
 static constexpr uint32_t FA_FLAG_TILE_REUSE_GROUPED = 16384;
+// scalar: the D_split lanes of a column group share the softmax work (flash_attn.comp SPLIT_SOFTMAX)
+static constexpr uint32_t FA_FLAG_SPLIT_SOFTMAX = 32768;
+
+// Split softmax needs subgroups and whole scores per lane: each of the d_split lanes owns (rows x cols per thread) / d_split
+// scores of a single row.
+static bool ggml_vk_fa_split_softmax_ok(const vk_fa_tuning_params& params, bool use_mask, bool use_logit_softcap, bool use_sparse, bool use_kv_rows, ggml_type k_type, ggml_type v_type) {
+    if (!params.split_softmax || params.path != FA_SCALAR || params.disable_subgroups || use_mask || use_logit_softcap || use_sparse || use_kv_rows ||
+        (k_type != GGML_TYPE_F16 && k_type != GGML_TYPE_F32) || (v_type != GGML_TYPE_F16 && v_type != GGML_TYPE_F32)) {
+        return false;
+    }
+    const uint32_t rows = params.block_rows / params.row_split;
+    const uint32_t cols_per_iter = params.workgroup_size / params.d_split / params.row_split;
+    if (rows == 0 || cols_per_iter == 0 || params.block_cols % cols_per_iter != 0) {
+        return false;
+    }
+    const auto pow2 = [](uint32_t x) { return x != 0 && (x & (x - 1)) == 0; };
+    const uint32_t cols = params.block_cols / cols_per_iter;
+    const uint32_t n = rows * cols;
+    return pow2(params.d_split) && pow2(n) && params.d_split >= rows && params.d_split <= params.subgroup_size &&
+           n % params.d_split == 0 && cols % (n / params.d_split) == 0;
+}
 
 vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool aligned, bool f32acc,
                                                   bool use_mask, bool use_mask_opt, bool use_logit_softcap, bool use_sparse, bool use_kv_rows, ggml_type k_type, ggml_type v_type,
@@ -1720,7 +1743,8 @@ vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_
                      (params.flip_direct ? 128 : 0) |
                      (use_kv_rows       ? 512 : 0) |
                      (use_fp8           ? FA_FLAG_FP8 : 0) |
-                     (params.tile_reuse  ? FA_FLAG_TILE_REUSE : 0);
+                     (params.tile_reuse  ? FA_FLAG_TILE_REUSE : 0) |
+                     (ggml_vk_fa_split_softmax_ok(params, use_mask, use_logit_softcap, use_sparse, use_kv_rows, k_type, v_type) ? FA_FLAG_SPLIT_SOFTMAX : 0);
 
     const uint32_t subgroup_size = params.disable_subgroups ? 0 : params.subgroup_size;
 

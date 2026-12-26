@@ -45,6 +45,14 @@ const bool USE_EXP2 = false;
 #endif
 const float LOG2E = 1.4426950408889634f;
 
+// Split softmax: the D_split lanes of a column group reduce-scatter the partial scores, so each lane owns
+// sm_own full scores of one row and computes max/exp once for them, then the lanes gather P for P*V.
+const uint32_t sm_n = rows_per_thread * cols_per_thread;
+const uint32_t sm_own = (sm_n + D_split - 1) / D_split;
+// The host sets SPLIT_SOFTMAX only with subgroups, D_split >= rows_per_thread, D_split | sm_n and sm_own | cols_per_thread
+const bool SPLIT_SM = SPLIT_SOFTMAX;
+const uint32_t sm_lanes_per_row = cols_per_thread / sm_own;
+
 
 layout (binding = 0) readonly buffer Q {float data_q[];};
 layout (binding = 0) readonly buffer QV4 {vec4 data_qv4[];};
@@ -200,6 +208,11 @@ void main() {
         Lf[r] = 0;
         Mf[r] = NEG_FLT_MAX_OVER_2;
     }
+
+    // Split softmax: Mf[0] and Lf[0] are the running max and sum of the row this lane owns scores of, own_P its P values of the current block
+    FLOAT_TYPE own_P[sm_own];
+    const uint32_t sm_c0 = (d_tid * sm_own) % cols_per_thread;
+    const uint32_t sm_base = SubGroupSize > 0 ? (gl_SubgroupInvocationID & ~(D_split - 1)) : 0;
 
     ACC_TYPE slope[rows_per_thread];
     [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
@@ -514,6 +527,55 @@ void main() {
         }
 #endif // MMQ
 
+        if (SPLIT_SM) {
+            // Same pairs in the same order as the butterfly below, so the sums are the same
+            ACC_TYPE sv[sm_n];
+            [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+                [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
+                    sv[r * cols_per_thread + c] = Sf[r][c];
+                }
+            }
+            [[unroll]] for (uint s = D_split / 2; s > 0; s >>= 1) {
+                const bool hi = (d_tid & s) != 0;
+                const uint32_t cnt = sm_n * s / D_split;
+                [[unroll]] for (uint32_t k = 0; k < cnt; ++k) {
+                    const ACC_TYPE send = hi ? sv[k] : sv[k + cnt];
+                    const ACC_TYPE keep = hi ? sv[k + cnt] : sv[k];
+                    sv[k] = keep + subgroupShuffleXor(send, s);
+                }
+            }
+
+            float own_max = NEG_FLT_MAX_OVER_2;
+            [[unroll]] for (uint32_t o = 0; o < sm_own; ++o) {
+                if (!KV_bounds_check || j * Bc + (sm_c0 + o) * cols_per_iter + col_tid < KV) {
+                    own_max = max(own_max, float(sv[o]));
+                }
+            }
+            [[unroll]] for (uint s = 1; s < sm_lanes_per_row; s <<= 1) {
+                own_max = max(own_max, subgroupShuffleXor(own_max, s));
+            }
+            own_max += USE_EXP2 ? (FATTN_KQ_MAX_OFFSET * LOG2E) : FATTN_KQ_MAX_OFFSET;
+            const float own_Mold = Mf[0];
+            Mf[0] = max(own_max, own_Mold);
+            const float own_eM = USE_EXP2 ? exp2(own_Mold - Mf[0]) : exp(own_Mold - Mf[0]);
+            Lf[0] = own_eM * Lf[0];
+
+            [[unroll]] for (uint32_t o = 0; o < sm_own; ++o) {
+                const bool own_active = !KV_bounds_check || j * Bc + (sm_c0 + o) * cols_per_iter + col_tid < KV;
+                own_P[o] = own_active ? FLOAT_TYPE(USE_EXP2 ? exp2(float(sv[o]) - Mf[0]) : exp(float(sv[o]) - Mf[0])) : FLOAT_TYPE(0);
+                Lf[0] += own_P[o];
+            }
+
+            float eMf[rows_per_thread];
+            [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+                eMf[r] = subgroupShuffle(own_eM, sm_base + r * sm_lanes_per_row);
+            }
+            [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
+                [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+                    Of[r][d] = FLOAT_TYPE(eMf[r]) * Of[r][d];
+                }
+            }
+        } else {
         [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
             // Compute sum across the D_split
             [[unroll]] for (uint s = D_split / 2; s > 0; s >>= 1) {
@@ -566,6 +628,7 @@ void main() {
                 Of[r][d] = FLOAT_TYPE(eMf[r]) * Of[r][d];
             }
         }
+        }
 
         if (SHMEM_STAGING != 0) {
             barrier();
@@ -608,8 +671,13 @@ void main() {
 
             FLOAT_TYPE Pf[rows_per_thread];
             [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
-                Pf[r] = kv_active ? FLOAT_TYPE(USE_EXP2 ? exp2(float(Sf[r][c]) - Mf[r]) : exp(float(Sf[r][c]) - Mf[r])) : FLOAT_TYPE(0);
-                Lf[r] += Pf[r];
+                if (SPLIT_SM) {
+                    const uint32_t f = r * cols_per_thread + c;
+                    Pf[r] = subgroupShuffle(own_P[f % sm_own], sm_base + f / sm_own);
+                } else {
+                    Pf[r] = kv_active ? FLOAT_TYPE(USE_EXP2 ? exp2(float(Sf[r][c]) - Mf[r]) : exp(float(Sf[r][c]) - Mf[r])) : FLOAT_TYPE(0);
+                    Lf[r] += Pf[r];
+                }
             }
 
             [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
@@ -618,6 +686,18 @@ void main() {
                     Of[r][d] = fma(FLOAT_TYPEV4(Pf[r]), Vf, Of[r][d]);
                 }
             }
+        }
+    }
+
+    if (SPLIT_SM) {
+        [[unroll]] for (uint s = 1; s < sm_lanes_per_row; s <<= 1) {
+            Lf[0] += subgroupShuffleXor(Lf[0], s);
+        }
+        const float own_M = Mf[0];
+        const float own_L = Lf[0];
+        [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+            Mf[r] = subgroupShuffle(own_M, sm_base + r * sm_lanes_per_row);
+            Lf[r] = subgroupShuffle(own_L, sm_base + r * sm_lanes_per_row);
         }
     }
 

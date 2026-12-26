@@ -2275,6 +2275,12 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     // (1008 tokens at 1/32 resolution, 20 heads of 64), no mask
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 16, {1, 1}, 4032, 4032, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 20, {1, 1}, 1008, 1008, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    // LLM prompt processing with head size 128, GQA 4, short context (masked)
+    for (int64_t kv : {512, 2048}) {
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {4, 1}, kv, 512, true, false, 0, 0, GGML_PREC_UNDEFINED, GGML_TYPE_F16, GGML_TYPE_F16));
+    }
+    // Anima/Cosmos DiT cross-attention over 512 text tokens
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 16, {1, 1}, 512, 4032, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
 
     // GCN sparse attention break-even for multiple query tokens.
     for (int64_t kv : {16384, 32768, 65536}) {
