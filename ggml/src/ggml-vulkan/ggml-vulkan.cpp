@@ -2387,6 +2387,9 @@ static bool ggml_vk_amd_large_tile_supported(const vk_device& device, ggml_type 
         switch (type) {
             case GGML_TYPE_IQ2_S:
                 return is_int;
+            case GGML_TYPE_F16:
+                // Vega iGPUs: the 128x128 tile is 33-52 % faster than 64x64 for f16 weights at n >= 512 (Vega 8)
+                return device->uma && !is_int;
             case GGML_TYPE_COUNT: // Shader setup has no source type.
             case GGML_TYPE_IQ1_S:
             case GGML_TYPE_IQ1_M:
