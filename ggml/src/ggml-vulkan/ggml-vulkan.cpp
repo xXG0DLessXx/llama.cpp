@@ -2597,6 +2597,20 @@ static bool ggml_vk_mmid_dedup_enabled(const vk_device & device) {
     return device->vendor_id == VK_VENDOR_ID_AMD && device->architecture == AMD_GCN && device->subgroup_size == 64;
 }
 
+// GCN iGPUs (RADV, uma), f16 x f32 mul_mm: whether the 128x128 tile is faster than 64x64. Fitted on a Vega 8 from two
+// sweeps over m 320..16384, n 77..16128, k 128..14336 (A/B per shape); 64x64 is more memory bound, so the gap also
+// depends on the memory clock. Its choice was at most ~5 % slower than the other tile there:
+// - k a multiple of 128: otherwise the large tile runs its unaligned shader (10-50 % slower, 2x at k % 128 == 64);
+// - enough work per 128x128 output tile: tiles * k >= 672 Ki, or fewer tiles at large k (>= 128 tiles at k >= 4096,
+//   >= 80 at k >= 5120). With less work it is up to 2x slower.
+static bool ggml_vk_gcn_f16_large_tile(uint32_t m, uint32_t n, uint32_t k) {
+    if (k % 128 != 0) {
+        return false;
+    }
+    const uint64_t tiles = (uint64_t) CEIL_DIV(m, 128) * CEIL_DIV(n, 128);
+    return tiles * k >= 672 * 1024 || (k >= 4096 && tiles >= 128) || (k >= 5120 && tiles >= 80);
+}
+
 void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     VK_LOG_DEBUG("ggml_vk_load_shaders(" << device->name << ")");
 
@@ -3314,8 +3328,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     vk_matmul_pipeline_pair pair{};
                     pair.align = tc.align;
                     pair.narrow_n_max = tc.narrow_n_max;
-                    pair.min_mn = tc.min_mn;
-                    pair.min_k = tc.min_k;
+                    pair.gcn_f16_gate = tc.gcn_f16_gate;
                     if (!key.stream_k) {
                         pair.unaligned = std::make_shared<vk_pipeline_struct>();
                     }
@@ -3892,9 +3905,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     } else
 #endif  // defined(VK_KHR_cooperative_matrix)
     {
-        // GCN iGPUs on RADV: for f16 weights x f32 activations (linear layers) the 128x128 tile takes 20-40 % less time
-        // than 64x64 at m, n >= 1024 and k >= 2048 (Vega 8), but up to 5 % slower at k <= 1536 and, depending on the
-        // shape, 4-70 % slower at n <= 768. f16 x f16 (im2col convolutions) keeps the 64x64 tile (2.3x slower there).
+        // GCN iGPUs on RADV: for f16 weights x f32 activations (linear layers) the 128x128 tile takes up to 50 % less
+        // time than 64x64 in large matmuls and is slower in small ones; ggml_vk_gcn_f16_large_tile() chooses.
+        // f16 x f16 (im2col convolutions) keeps the 64x64 tile (2.3x slower there).
         const bool gcn_f16_f32_large = device->architecture == AMD_GCN && device->driver_id == vk::DriverId::eMesaRadv &&
                                        device->uma && !device->mul_mat_l[GGML_TYPE_F16] &&
                                        ggml_vk_matmul_shmem_support(device, l_warptile, false, GGML_TYPE_F16);
@@ -3906,8 +3919,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             if (gcn_f16_f32_large && key.type_a == GGML_TYPE_F16 && key.type_b == GGML_TYPE_F32 && !key.mul_mat_id &&
                 tc.size() == 2 && tc_base.size() == 3) {
                 tc.push_back(tc_base[2]);
-                tc.back().min_mn = 1024;
-                tc.back().min_k  = 2048;
+                tc.back().gcn_f16_gate = true;
             }
             if (!tc.empty()) create_mm_pipelines(key, tc, name, shaders, pc_size, pc,
                 [&](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_spec(wt, a); },
@@ -4185,7 +4197,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             }
             uint32_t last = (uint32_t)configs.size() - 1;
             while (last > 0 && configs[last].narrow_n_max != 0) --last;
-            if (last == 2 && (m < configs[2].min_mn || n < configs[2].min_mn || k < configs[2].min_k)) last = 1;
+            if (last == 2 && configs[2].gcn_f16_gate && !ggml_vk_gcn_f16_large_tile(m, n, k)) last = 1;
             if (last == 0 || m <= 32 || n <= 32) return 0;
             if (last == 1) return 1;
             if (m <= 64 || n <= 64) return 1;

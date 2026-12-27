@@ -365,8 +365,7 @@ struct vk_matmul_pipeline_pair {
     vk_pipeline aligned_k_tail;
     uint32_t align;
     uint32_t narrow_n_max = 0;
-    uint32_t min_mn = 0;
-    uint32_t min_k = 0;
+    bool gcn_f16_gate = false;
 };
 
 struct vk_tile_config {
@@ -374,9 +373,8 @@ struct vk_tile_config {
     std::array<uint32_t, 3> wg_denoms;
     uint32_t align;
     uint32_t narrow_n_max = 0;
-    // Non-coopmat selector: a large tile with these set is only used if m and n >= min_mn and k >= min_k.
-    uint32_t min_mn = 0;
-    uint32_t min_k = 0;
+    // Non-coopmat selector: a large tile with this set is only used where ggml_vk_gcn_f16_large_tile() allows it.
+    bool gcn_f16_gate = false;
 };
 
 // Order of the Xe2 int8 coopmat tiles, matmul_id only has the first three
