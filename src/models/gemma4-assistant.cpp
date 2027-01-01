@@ -38,6 +38,25 @@ void llama_model_gemma4_assistant::load_arch_tensors(llama_model_loader & ml) {
     const ggml_tensor * d2t_meta = ml.get_tensor_meta("d2t");
     if (d2t_meta) {
         const int64_t n_vocab_draft = d2t_meta->ne[0];
+        // the ids index the logits rows (ggml_set_rows): check them once here, no backend bounds-checks them
+        if ((d2t_meta->type != GGML_TYPE_I32 && d2t_meta->type != GGML_TYPE_I64) || ggml_n_dims(d2t_meta) != 1 ||
+                n_vocab_draft < 1 || n_vocab_draft > n_vocab) {
+            throw std::runtime_error("Gemma 4 assistant: d2t must be a 1-d I32/I64 tensor of at most n_vocab ids");
+        }
+        {
+            const auto & w = ml.require_weight("d2t");
+            std::vector<uint8_t> buf(ggml_nbytes(d2t_meta));
+            ml.files.at(w.idx)->seek(w.offs, SEEK_SET);
+            ml.files.at(w.idx)->read_raw(buf.data(), buf.size());
+            for (int64_t i = 0; i < n_vocab_draft; ++i) {
+                const int64_t id = d2t_meta->type == GGML_TYPE_I64 ? ((const int64_t *) buf.data())[i]
+                                                                   : ((const int32_t *) buf.data())[i];
+                if (id < 0 || id >= n_vocab) {
+                    throw std::runtime_error(format("Gemma 4 assistant: d2t[%lld] = %lld is not a token id",
+                                                    (long long) i, (long long) id));
+                }
+            }
+        }
         d2t    = create_tensor(tn(LLM_TENSOR_D2T), { n_vocab_draft }, 0);
         output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab_draft }, 0);
         LLAMA_LOG_INFO("%s: Gemma 4 assistant using d2t draft-vocab trim (draft_vocab_size = %lld)\n",
