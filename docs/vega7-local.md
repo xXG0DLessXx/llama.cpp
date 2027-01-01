@@ -25,6 +25,8 @@ change behaviour on AMD GCN; other GPUs keep upstream behaviour unless noted.
 | vulkan: GCN iGPU matmul tiles for prompt processing | medium quant tile 64x64 on 128 invocations (2x4 per sub-tile); 64x32 MUL_MAT_ID tile for Q4_0/Q4_1/Q5_x/Q8_0/IQ4_NL | pp512 26B +19 %, E4B +13 %, results unchanged (same KLD) |
 | vulkan: fuse GATED_DELTA_NET with the CPY of its state | delta-net decode/verify (< 64 tokens): the shader writes the final state straight into the state cache, no 2 MiB copy per layer (all GPUs) | Qwen4-35B-A3B decode +3..5 %, MTP +3 %, output bit-identical |
 | vulkan: MUL_MAT_ID tile by rows per expert on GCN iGPUs (part of upstream #35757) | prompt batches of many-expert MoE (top-8 of 256: 16 rows per expert at ubatch 512) pick the tile by rows per expert, not batch size; k-quant/IQ experts only (Q4_0 etc. keep the 64x32 tile) | Qwen4-35B-A3B pp512 +7.7 %, logits unchanged; Gemma unaffected |
+| vulkan: K-quant mat-vec: skip the rows a row-group call does not own | upstream #35859 made short-row (k <= 256) K-quant mat-vec calls recompute a clamped row up to NUM_ROWS times; a uniform early exit restores the old work (all GPUs) | q6_K k=256 15.8 -> 7.0 ms/token, Qwen4-35B-A3B tg +9.7 % vs plain rebase |
+| vulkan: mat-vec shaders: straight-line code for a single column chunk | upstream #35859 wrapped the K-quant/IQ/TQ2_0 mat-vec loops in a column-chunk loop that compiles to slower code on GCN even when it runs once; one chunk now gets straight-line code (all GPUs, same arithmetic) | q5_K m=12288 k=2048 529 -> 406 us, iq4_xs MoE 568 -> 358 us; Qwen4 decode back to the b13713 fork speed |
 
 ## How changes were checked
 
@@ -51,6 +53,8 @@ change behaviour on AMD GCN; other GPUs keep upstream behaviour unless noted.
 
 ## Not in this branch
 
-The branch is based on release b13713. The server builds that release plus these commits as patches made
+The branch is based on release b13876 (rebased 2027-01-01 from b13713; Gemma 4 26B/E4B logits identical to the old
+base, speed within noise; Qwen4-35B-A3B prompt +4 %, decode +0.4 % after the two mat-vec fixes below, KLD to a CPU
+f32 reference 0.089 -> 0.088). The server builds that release plus these commits as patches made
 1:1 with `git format-patch` (no hand ports); its deployment files, model presets and measurements live with the
 server (README, BENCHMARK, OPTIMIZATION-LOG).
