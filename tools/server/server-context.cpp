@@ -43,6 +43,8 @@
 #   define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 constexpr int HTTP_POLLING_SECONDS = 1;
@@ -1337,23 +1339,71 @@ private:
         return true;
     }
 
-    // --slot-persist: slot 0 is kept in <slot-save-path>/<model name>.slot while the model is unloaded or asleep
-    std::string slot_persist_path() const {
-        if (!params_base.slot_persist || params_base.slot_save_path.empty()) {
-            return "";
-        }
+    // --slot-persist: slot 0 is kept in <slot-save-path>/<model name>.<compat>.slot while the model is unloaded or
+    // asleep. <compat> is the fingerprint of the disk prompt cache (model, draft and mmproj files by path, size and
+    // time, LoRAs, control vectors, context layout), so a state is only restored into the model and settings that
+    // produced it; after a change the old file is simply not found, and the next save removes it.
+    std::string slot_persist_name() const {
         std::string name = model_name.empty() ? std::string("model") : model_name;
         for (char & c : name) {
             if (!(std::isalnum((unsigned char) c) || c == '.' || c == '-' || c == '_')) {
                 c = '_';
             }
         }
-        return params_base.slot_save_path + name + ".slot";
+        return name;
+    }
+
+    std::string slot_persist_compat() const {
+        const auto id_tgt = llama_state_seq_compat_id(ctx_tgt);
+        const auto id_dft = ctx_dft ? std::optional<uint64_t>(llama_state_seq_compat_id(ctx_dft)) : std::nullopt;
+        return server_prompt_cache_disk_compat(params_base, id_tgt, id_dft);
+    }
+
+    // true for the files of this model name with any compat (and the pre-compat "<name>.slot"), and their temporaries
+    static bool slot_persist_is_own_file(const std::string & file, const std::string & name) {
+        if (file.rfind(name + ".", 0) != 0) {
+            return false;
+        }
+        std::string rest = file.substr(name.size() + 1);
+        const size_t tmp = rest.find(".slot.tmp");
+        if (tmp != std::string::npos) {
+            rest = rest.substr(0, tmp + 5);
+        }
+        if (rest == "slot" || rest.rfind("slot.tmp", 0) == 0) {
+            return true;
+        }
+        if (rest.size() != 16 + 5 || rest.compare(16, 5, ".slot") != 0) {
+            return false;
+        }
+        return std::all_of(rest.begin(), rest.begin() + 16, [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
+    }
+
+    std::string slot_persist_path() const {
+        if (!params_base.slot_persist || params_base.slot_save_path.empty() || ctx_tgt == nullptr) {
+            return "";
+        }
+        return params_base.slot_save_path + slot_persist_name() + "." + slot_persist_compat() + ".slot";
+    }
+
+    // removes the files of this model name except keep (other compats, the old format, stale temporaries)
+    void slot_persist_remove_others(const std::string & keep) const {
+        const std::string name = slot_persist_name();
+        std::error_code ec;
+        for (const auto & entry : std::filesystem::directory_iterator(params_base.slot_save_path, ec)) {
+            const std::string file = entry.path().filename().string();
+            if (entry.path().string() == keep || !slot_persist_is_own_file(file, name)) {
+                continue;
+            }
+            std::error_code ec_rm;
+            if (std::filesystem::remove(entry.path(), ec_rm)) {
+                SRV_INF("slot persist: removed the outdated '%s'\n", entry.path().string().c_str());
+            }
+        }
     }
 
     void slot_persist_save() {
         const std::string path = slot_persist_path();
-        if (path.empty() || ctx_tgt == nullptr || slots.empty()) {
+        if (path.empty() || slots.empty()) {
             return;
         }
         server_slot & slot = slots[0];
@@ -1362,7 +1412,17 @@ private:
             return; // keep the previous file: a short prompt is quick to process again
         }
         const int64_t t_start = ggml_time_us();
-        const std::string path_tmp = path + ".tmp";
+        // the state holds the prompt: a new owner-only file with a unique name, reopened by name for the write
+        std::string path_tmp = path + ".tmp";
+#if !defined(_WIN32)
+        path_tmp += ".XXXXXX";
+        const int fd = mkstemp(path_tmp.data());
+        if (fd < 0) {
+            SRV_WRN("slot persist: failed to create a temporary file next to '%s'\n", path.c_str());
+            return;
+        }
+        close(fd);
+#endif
         size_t n_bytes = 0;
         std::string err;
         if (!slot_save_file(slot, path_tmp, n_bytes, err)) {
@@ -1370,22 +1430,38 @@ private:
             std::remove(path_tmp.c_str());
             return;
         }
-        if (std::rename(path_tmp.c_str(), path.c_str()) != 0) {
-            SRV_WRN("slot persist: failed to rename '%s'\n", path_tmp.c_str());
+        std::error_code ec;
+        std::filesystem::rename(path_tmp, path, ec);
+        if (ec) {
+            SRV_WRN("slot persist: failed to rename '%s': %s\n", path_tmp.c_str(), ec.message().c_str());
             std::remove(path_tmp.c_str());
             return;
         }
+        slot_persist_remove_others(path);
         SRV_INF("slot persist: saved %zu tokens, %.1f MiB in %.1f s to '%s'\n", n_tokens,
                 n_bytes / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1e6, path.c_str());
     }
 
     void slot_persist_restore() {
+        if (params_base.slot_persist && params_base.slot_save_path.empty()) {
+            SRV_WRN("%s", "--slot-persist needs --slot-save-path, slot 0 is not kept\n");
+            return;
+        }
         const std::string path = slot_persist_path();
-        if (path.empty() || ctx_tgt == nullptr || slots.empty()) {
+        if (path.empty() || slots.empty()) {
             return;
         }
         std::error_code ec;
         if (!std::filesystem::is_regular_file(path, ec)) {
+            // a file of this model name with another compat or the old format is never restored into this model
+            const std::string name = slot_persist_name();
+            for (const auto & entry : std::filesystem::directory_iterator(params_base.slot_save_path, ec)) {
+                const std::string file = entry.path().filename().string();
+                if (slot_persist_is_own_file(file, name) && file.find(".tmp") == std::string::npos) {
+                    SRV_INF("slot persist: '%s' was saved for another model file or settings, not restored\n",
+                            entry.path().string().c_str());
+                }
+            }
             return;
         }
         const int64_t t_start = ggml_time_us();

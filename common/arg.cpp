@@ -3875,7 +3875,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--slot-persist"},
         "keep slot 0 across model unloads, sleep and restarts: save it to --slot-save-path when the model is unloaded\n"
         "or goes to sleep, and restore it when the model is loaded again (needs --slot-save-path; prompts shorter\n"
-        "than --cache-disk-min-tokens are not saved)",
+        "than --cache-disk-min-tokens are not saved). The file is only restored into the same model, draft, mmproj,\n"
+        "LoRA and context settings that saved it; files are owner-only",
         [](common_params & params) {
             params.slot_persist = true;
         }
