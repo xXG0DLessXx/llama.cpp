@@ -16,7 +16,7 @@ change behaviour on AMD GCN; other GPUs keep upstream behaviour unless noted.
 | vulkan: expert dedup for small MUL_MAT_ID mat-vec batches | 2-4 token verify batches read each shared expert once | +3 %, greedy output identical |
 | common, server: list-valued --logit-bias | comma-separated `--logit-bias` (usable in presets); request `logit_bias` keeps server defaults | anti-slop biases |
 | vulkan: GCN scalar FA layouts for large heads | head size 512: d_split 16 (old layout spilled ~1100 VGPRs **and computed wrong results**, KLD 0.04); 256: 8 rows | FA 112 -> 432 GFLOPS; prompt reading at 20-46K context ~3x |
-| server: --slot-persist | slot 0 saved on sleep/exit, restored on load (streamed, little RAM) | 27K-token prompt back in ~1 s instead of ~7 min |
+| server: --slot-persist | slot 0 saved on sleep/exit, restored on load (streamed, little RAM); since 2027-01-01 only into the same model files and settings (fingerprint in the file name), owner-only files | 27K-token prompt back in ~1 s instead of ~7 min |
 | vulkan: 24-row FA tile for 17-24 rows at head size 512 | 3-token MTP verify x GQA 8 in one tile | verify FA -24 %, +19-31 % from 2K context |
 | vulkan: GGML_VK_F32ACC | opt-in full f32 accumulation in mul_mm | KLD vs f32 0.080 -> 0.033, prompt -20..-29 % |
 | vulkan: GCN FA layouts for head sizes 128 and 64 | diffusion-model attention shapes | +47 % / +12 % kernel |
@@ -27,6 +27,7 @@ change behaviour on AMD GCN; other GPUs keep upstream behaviour unless noted.
 | vulkan: MUL_MAT_ID tile by rows per expert on GCN iGPUs (part of upstream #35757) | prompt batches of many-expert MoE (top-8 of 256: 16 rows per expert at ubatch 512) pick the tile by rows per expert, not batch size; k-quant/IQ experts only (Q4_0 etc. keep the 64x32 tile) | Qwen4-35B-A3B pp512 +7.7 %, logits unchanged; Gemma unaffected |
 | vulkan: K-quant mat-vec: skip the rows a row-group call does not own | upstream #35859 made short-row (k <= 256) K-quant mat-vec calls recompute a clamped row up to NUM_ROWS times; a uniform early exit restores the old work (all GPUs) | q6_K k=256 15.8 -> 7.0 ms/token, Qwen4-35B-A3B tg +9.7 % vs plain rebase |
 | vulkan: mat-vec shaders: straight-line code for a single column chunk | upstream #35859 wrapped the K-quant/IQ/TQ2_0 mat-vec loops in a column-chunk loop that compiles to slower code on GCN even when it runs once; one chunk now gets straight-line code (all GPUs, same arithmetic) | q5_K m=12288 k=2048 529 -> 406 us, iq4_xs MoE 568 -> 358 us; Qwen4 decode back to the b13713 fork speed |
+| gemma4-assistant: validate the d2t ids | a drafter with out-of-range d2t ids fails to load instead of writing outside the logits | no speed change |
 
 ## How changes were checked
 
