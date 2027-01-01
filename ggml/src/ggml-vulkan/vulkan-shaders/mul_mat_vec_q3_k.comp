@@ -14,6 +14,10 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint ix, co
     const uint y_idx = i * QUANT_K + y_offset;
 
     [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+        // uniform exit: the row-group path passes NUM_ROWS / row_groups rows, the last workgroup fewer
+        if (n >= num_rows) {
+            break;
+        }
         const uint ib0 = a_offset + (first_row + min(n, num_rows - 1)*row_stride)*num_blocks_per_row;
         csel ^= 1;
 

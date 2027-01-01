@@ -13,6 +13,10 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, 
     const uint y2_idx = y1_idx + 128;
 
     [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+        // uniform exit: the row-group path passes NUM_ROWS / row_groups rows, the last workgroup fewer
+        if (n >= num_rows) {
+            break;
+        }
         const uint ib0 = a_offset + (first_row + min(n, num_rows - 1)*row_stride)*num_blocks_per_row;
         const FLOAT_TYPEV2 dm = FLOAT_TYPEV2(data_a[ib0 + i].dm);
 
